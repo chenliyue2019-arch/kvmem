@@ -126,6 +126,23 @@ class VideoQueueTests(unittest.TestCase):
             self.queue.submit(dict(PROMPT, exclusive=True))
         self.assertFalse(self.queue.snapshot()['data'])
 
+    def test_prompt_failure_exposes_gpu_oom_without_leaking_log(self):
+        def failed_worker(*_):
+            with (self.queue.directory / 'video.log').open('ab') as log:
+                log.write(b'private log line\n[E] ggml: cudaMalloc failed: out of memory\n')
+            raise RuntimeError('prompt encoding failed')
+
+        with patch('console_video.launch') as launch:
+            launch.return_value.__enter__.return_value.generate.side_effect = failed_worker
+            with self.queue.lock:
+                job_id = self.queue.submit(PROMPT)['id']
+                thread = self.queue.thread
+            thread.join(3)
+        record = self.queue.snapshot(job_id)
+        self.assertEqual(record['status'], 'failed')
+        self.assertEqual(record['error_code'], 'insufficient_vram')
+        self.assertNotIn('private log line', str(record))
+
     def test_failure_does_not_block_following_job_or_persist_image(self):
         self.queue._generate = Mock(side_effect=[RuntimeError('worker failed'), WEBM])
         with self.queue.lock:

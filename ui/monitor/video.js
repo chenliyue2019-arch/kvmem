@@ -115,7 +115,9 @@
       find('#v-download').download = selected + '.webm';
     }
     find('#v-stage').textContent = job ? stage(job) : tr('视频预览', 'Video preview');
-    find('#v-error').textContent = job?.error || '';
+    find('#v-error').textContent = job?.error_code === 'insufficient_vram'
+      ? tr('显存不足。请释放显存，或降低分辨率和帧数后重试。', job.error)
+      : job?.error || '';
     const bar = find('progress');
     bar.hidden = !active;
     if (job?.progress?.total) {

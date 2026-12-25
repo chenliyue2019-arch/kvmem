@@ -12,10 +12,15 @@ import threading
 import time
 
 from launcher.diffusion import VideoBackend, launch, normalize_request, video_payload
+from console_memory import OOM
 
 JOB_PATH = re.compile(r'/v1/videos/(video_[0-9a-f]{24})(?:/(content|cancel))?')
 TERMINAL = ('completed', 'cancelled', 'failed')
 MAX_VIDEO_REQUEST = 24 * 1024 * 1024
+
+
+class VideoMemoryError(RuntimeError):
+    """A device allocation failed before the worker reported its stage error."""
 
 
 def default_backend(root, worker=None, model_dir=None, device='ROCm0'):
@@ -145,9 +150,19 @@ class VideoQueue:
             self.records[self.active]['progress'] = value
 
     def _generate(self, options, image):
-        with self.private_log(self.directory / 'video.log', truncate=True) as log:
-            with launch(self.backend, options, self.directory, log) as worker:
-                return worker.generate(video_payload(options, image), self._progress, self.cancelled)
+        path = self.directory / 'video.log'
+        with self.private_log(path, truncate=True) as log:
+            try:
+                with launch(self.backend, options, self.directory, log) as worker:
+                    return worker.generate(video_payload(options, image), self._progress, self.cancelled)
+            except (RuntimeError, OSError, http.client.HTTPException) as error:
+                # A failed GPU allocation can surface as a generic prompt encoding error.
+                with path.open('rb') as stream:
+                    stream.seek(max(0, path.stat().st_size - 32768))
+                    tail = stream.read(32768).decode('utf-8', errors='replace')
+                if OOM.search(tail) or re.search(r'hip(?:Malloc|Error)[^\n]*out of memory', tail, re.I):
+                    raise VideoMemoryError('Insufficient GPU memory. Free VRAM or reduce resolution and frames.') from error
+                raise
 
     def _execute(self, record, image):
         video = self._generate(record['options'], image)
@@ -188,6 +203,8 @@ class VideoQueue:
                 with self.lock:
                     if record['status'] not in TERMINAL and not self.cancelled.is_set():
                         record.update(status='failed', error=str(error)[:512])
+                        if isinstance(error, VideoMemoryError):
+                            record['error_code'] = 'insufficient_vram'
             finally:
                 with self.lock:
                     if record['status'] not in TERMINAL and self.cancelled.is_set():
