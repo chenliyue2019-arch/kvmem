@@ -10,3 +10,7 @@
 [submodule "backends/polystrata"]
 	path = backends/polystrata
 	url = https://github.com/simplexai-labs/PolyStrata.git
+[submodule "diffusion"]
+	path = backends/stable-diffusion.cpp
+	url = https://github.com/leejet/stable-diffusion.cpp.git
+	shallow = true

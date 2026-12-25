@@ -1,5 +1,13 @@
 {
   "layout": "git-submodules-with-patches",
+  "diffusion": {
+    "path": "backends/stable-diffusion.cpp",
+    "upstream": "https://github.com/leejet/stable-diffusion.cpp.git",
+    "base_commit": "0a45f1ec4c4dde81ac8fe1b231bed42756498649",
+    "license_file": "backends/stable-diffusion.cpp/LICENSE",
+    "optional": true,
+    "submodules": ["ggml", "thirdparty/libwebp", "thirdparty/libwebm"]
+  },
   "llamacpp": {
     "path": "backends/llamacpp",
     "upstream": "https://github.com/ggml-org/llama.cpp.git",

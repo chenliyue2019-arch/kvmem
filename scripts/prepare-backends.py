@@ -82,6 +82,21 @@ def verify_patch_series(directory, entry, patches):
 
 def prepare(name, entry, check_only):
     directory = ROOT / entry['path']
+    if name == 'diffusion':
+        # This unpatched, independent worker needs neither the upstream web UI
+        # nor the CUDA-only CUTLASS checkout for HIP.
+        if not check_only and not (directory / '.git').exists():
+            git(ROOT, 'submodule', 'update', '--init', '--depth', '1', '--', entry['path'])
+        if not (directory / '.git').exists() or git(directory, 'rev-parse', 'HEAD').stdout.strip() != entry['base_commit']:
+            raise RuntimeError(f'{name}: expected the pinned checkout {entry["base_commit"]}')
+        modules = entry['submodules']
+        if not check_only:
+            git(directory, 'submodule', 'update', '--init', '--depth', '1', '--', *modules)
+        status = git(directory, 'submodule', 'status', '--', *modules).stdout.splitlines()
+        if len(status) != len(modules) or any(not line.startswith(' ') for line in status):
+            raise RuntimeError(f'{name}: missing or mismatched dependencies')
+        print(f'{name}: {entry["base_commit"][:12]} ready', flush=True)
+        return
     patches = patch_series(name, entry)
     # Exported source bundles contain prepared sources and a per-file manifest, without Git metadata.
     if not (ROOT / '.git').exists():
@@ -131,12 +146,15 @@ def prepare(name, entry, check_only):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--backend', choices=('llamacpp', 'ninfer', 'polystrata', 'all'), default='all')
+    parser.add_argument('--backend', choices=('llamacpp', 'ninfer', 'polystrata', 'diffusion', 'all'), default='all')
     parser.add_argument('--check', action='store_true',
                         help='verify exact prepared sources without fetching or applying patches')
     args = parser.parse_args()
     versions = json.loads((ROOT / 'backends/versions.json').read_text(encoding='utf-8'))
-    names = tuple(name for name,entry in versions.items() if isinstance(entry,dict) and 'path' in entry) if args.backend == 'all' else (args.backend,)
+    names = (args.backend,)
+    if args.backend == 'all':
+        names = tuple(name for name, entry in versions.items()
+                      if isinstance(entry, dict) and 'path' in entry and not entry.get('optional'))
     try:
         for name in names:
             prepare(name, versions[name], args.check)
