@@ -31,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from console_chat import ChatBridge, MAX_BODY
+from console_video import JOB_PATH, MAX_VIDEO_REQUEST, VideoQueue, default_backend
 from console_hardware import SystemHardwareSampler
 from console_radiance import enrich_props, enrich_status, enrich_hardware
 from console_memory import diagnose as diagnose_memory, validate_budget_plan
@@ -237,7 +238,7 @@ class WindowsJob:
 
 
 class Controller:
-    def __init__(self, backend_root, state_dir, port, prefer_bundled_worker=False):
+    def __init__(self, backend_root, state_dir, port, prefer_bundled_worker=False, video_backend=None):
         self.backend_root = Path(backend_root).resolve()
         self.state_dir = Path(state_dir).resolve()
         prepare_state_directory(self.state_dir)
@@ -304,6 +305,7 @@ class Controller:
         self.observed_pending = ''
         self.instance = secrets.token_hex(12)
         self.chat = ChatBridge(self)
+        self.video = VideoQueue(self, private_log, video_backend)
         self.redactions = set()
         self.exit_code = None
         self.memory_trial = None
@@ -1355,6 +1357,8 @@ class Controller:
         action, profile, scope = data.get('action'), data.get('profile_id'), data.get('scope', 'user')
         manager = self.services()
         with self.lock:
+            if action in ('start', 'restart'):
+                self.video.ensure_llm_allowed()
             if action == 'disconnect':
                 # Disconnecting only changes this console's selection. It must
                 # also work when the registration or system unit was removed.
@@ -1412,6 +1416,7 @@ class Controller:
 
     def close(self):
         self.stop_auto_update_check()
+        self.video.close()
         # Persistent services belong to systemd and survive closing the UI.
         with self.lock:
             self.chat.cancel_all()
@@ -1469,6 +1474,7 @@ class Controller:
         else:
             p['Budget'] = min_budget
         with self.lock:
+            self.video.ensure_llm_allowed()
             if self.budget_busy or (self.process and self.process.poll() is None):
                 raise ValueError('请等待测算完成或停止运行中的服务 / Wait for planning or stop the running service')
             self.budget_busy = True
@@ -1895,6 +1901,7 @@ class Controller:
                 c.get('zh', c.get('en', '')) + ': ' + c.get('detail', '')
                 for c in health['checks'] if c['status'] == 'error'))
         with self.lock:
+            self.video.ensure_llm_allowed()
             if self.service_selection:
                 current = self.services().status(**self.service_selection)
                 if current['active'] in ('active', 'activating', 'deactivating'):
@@ -1947,6 +1954,7 @@ class Controller:
                       for c in health['checks'] if c['status'] == 'error']
             raise ValueError('Model inspection blocked launch: ' + '; '.join(errors))
         with self.lock:
+            self.video.ensure_llm_allowed()
             if self.budget_busy:
                 raise ValueError('正在测算 budget，请稍后启动 / Budget planning is in progress')
             if self.process and self.process.poll() is None:
@@ -2305,7 +2313,23 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = urlsplit(self.path).path
         try:
-            if path == '/api/chat/context':
+            if path == '/api/video/config':
+                self.reply(200, self.control.video.backend.inspect())
+            elif path == '/v1/videos':
+                self.reply(200, self.control.video.snapshot())
+            elif match := JOB_PATH.fullmatch(path):
+                job_id, action = match.groups()
+                if action == 'content':
+                    stream = self.control.video.content(job_id)
+                    if stream:
+                        with stream:
+                            self.reply(200, stream.read(), 'video/webm')
+                        return
+                elif action is None:
+                    self.video_response(self.control.video.snapshot(job_id))
+                    return
+                self.reply(404, {'error': 'Video unavailable'})
+            elif path == '/api/chat/context':
                 self.reply(200, self.control.chat.context())
             elif path.startswith('/api/chat/requests/'):
                 record = self.control.chat.record(path.rsplit('/',1)[1])
@@ -2452,7 +2476,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(503, {'error': str(error)})
 
     def asset(self, name):
-        allowed = {'index.html', 'monitor.css', 'monitor.js', 'i18n.js', 'launcher.css', 'launcher.js',
+        allowed = {'index.html', 'monitor.css', 'monitor.js', 'i18n.js', 'launcher.css', 'launcher.js', 'video.css', 'video.js',
                    'Strata-LICENSE.txt', 'Outfit-OFL.txt', 'outfit-latin-wght.woff2', 'console-shell.js', 'console-shell.css', 'history-export.html', 'logs.js', 'logs.css'}
         if name not in allowed:
             self.reply(404, {'error': 'Not found'}); return
@@ -2470,18 +2494,44 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(404, {'error':'Not found'}); return
         self.reply(200,file.read_bytes(),media_type(file.name))
 
+    def video_response(self, record):
+        self.reply(200 if record else 404, record or {'error': 'Unknown video job'})
+
+    def do_DELETE(self):
+        if not self.trusted(mutate=True):
+            return
+        match = JOB_PATH.fullmatch(self.path)
+        if not match or match[2]:
+            self.reply(404, {'error': 'Not found'})
+            return
+        try:
+            self.video_response(self.control.video.delete(match[1]))
+        except (ValueError, OSError) as error:
+            self.reply(400, {'error': str(error)})
+
     def do_POST(self):
         if not self.trusted(mutate=True):
             return
         try:
+            match = JOB_PATH.fullmatch(self.path)
+            if match and match[2] == 'cancel':
+                self.video_response(self.control.video.cancel(match[1]))
+                return
             if self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
                 raise ValueError('Expected application/json')
             size = int(self.headers.get('Content-Length', '0'))
             is_chat = self.path == '/api/chat/completions'
             limit = TEMPLATE_BODY_LIMIT if self.path == '/api/launcher/templates' else 65536
-            if not 0 < size <= (MAX_BODY if is_chat else limit):
+            if is_chat:
+                limit = MAX_BODY
+            if self.path == '/v1/videos':
+                limit = MAX_VIDEO_REQUEST
+            if not 0 < size <= limit:
                 raise ValueError('Invalid request size')
             data = json.loads(self.rfile.read(size))
+            if self.path == '/v1/videos':
+                self.reply(202, self.control.video.submit(data))
+                return
             if is_chat:
                 self.control.chat.stream(self, data); return
             if self.path == '/api/chat/cancel':
@@ -2633,6 +2683,9 @@ def main():
     parser.add_argument('--host', type=console_host, default='127.0.0.1', help='console listen IPv4 address; 0.0.0.0 allows LAN access')
     parser.add_argument('--prompt-address', action='store_true', help='confirm console IP and port before starting')
     parser.add_argument('--backend-root', type=Path, default=ROOT)
+    parser.add_argument('--video-model-dir', type=Path, help='Wan2.2 TI2V-5B model directory')
+    parser.add_argument('--video-worker', type=Path, help='Path to the HIP sd-server executable')
+    parser.add_argument('--video-device', default='ROCm0', help='GPU from sd-cli --list-devices')
     default_state = ROOT / 'build/local-console' if os.name == 'nt' else Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'kvmem/console'
     parser.add_argument('--state-dir', type=Path, default=default_state)
     parser.add_argument('--profiles-root', type=Path, default=None if os.name == 'nt' else Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'kvmem/profiles', help='Generated versions; Linux defaults to XDG_CONFIG_HOME/kvmem/profiles')
@@ -2671,7 +2724,8 @@ def main():
                     os.environ.setdefault('ROCM_PATH', str(flat_dir))
                     os.environ.setdefault('HIP_PATH', str(flat_dir))
                     break
-    control = Controller(args.backend_root, args.state_dir, args.port, args.prefer_bundled_worker)
+    video_backend = default_backend(args.backend_root, args.video_worker, args.video_model_dir, args.video_device)
+    control = Controller(args.backend_root, args.state_dir, args.port, args.prefer_bundled_worker, video_backend)
     if args.profiles_root:
         control.profiles_root = args.profiles_root.resolve()
     while True:

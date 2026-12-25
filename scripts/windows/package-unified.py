@@ -32,11 +32,11 @@ UPDATE_CHECK = 'scripts/launcher/update_check.py'
 COMMON_OVERLAYS = (
     'START-HERE-CN.bat', 'START-HERE-EN.bat',
     'scripts/local-console.py', 'scripts/console_chat.py', 'scripts/console_hardware.py',
-    'scripts/console_memory.py', 'scripts/console_radiance.py', 'scripts/console_state.py',
+    'scripts/console_memory.py', 'scripts/console_video.py', 'scripts/console_radiance.py', 'scripts/console_state.py',
     'scripts/model_health.py', 'scripts/check-recall-worker.py',
     'scripts/windows_amd_hardware.py', 'scripts/windows_gpu_hardware.py',
     'scripts/launcher-capabilities.json', 'scripts/speculative-capabilities.json',
-    'scripts/launcher/__init__.py', 'scripts/launcher/config.py', 'scripts/launcher/export.py',
+    'scripts/launcher/__init__.py', 'scripts/launcher/config.py', 'scripts/launcher/diffusion.py', 'scripts/launcher/export.py',
     'scripts/launcher/keep_bands.py', 'scripts/launcher/plan.py', 'scripts/launcher/polystrata.py',
     'scripts/launcher/radiance.py', 'scripts/launcher/recall.py', 'scripts/launcher/services.py',
     'scripts/launcher/systemd.py', UPDATE_CHECK, 'scripts/launcher/worker.py',
@@ -49,7 +49,7 @@ COMMON_OVERLAYS = (
     'ui/monitor/index.html', 'ui/monitor/monitor.css', 'ui/monitor/monitor.js',
     'ui/monitor/i18n.js', 'ui/monitor/launcher.css', 'ui/monitor/launcher.js',
     'ui/monitor/console-shell.js', 'ui/monitor/console-shell.css',
-    'ui/monitor/logs.js', 'ui/monitor/logs.css',
+    'ui/monitor/logs.js', 'ui/monitor/logs.css', 'ui/monitor/video.js', 'ui/monitor/video.css',
     'ui/monitor/history-export.html', 'ui/monitor/Strata-LICENSE.txt',
     'ui/monitor/Outfit-OFL.txt', 'ui/monitor/outfit-latin-wght.woff2',
 )

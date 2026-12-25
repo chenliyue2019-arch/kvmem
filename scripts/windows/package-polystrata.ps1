@@ -272,11 +272,11 @@ foreach($module in $modules) {
         Copy-Item -LiteralPath $file.FullName -Destination $dest
     }
 }
-$consoleInspection = @('scripts/model_health.py', 'scripts/console_hardware.py', 'scripts/console_memory.py', 'scripts/requirements-console.txt')
+$consoleInspection = @('scripts/model_health.py', 'scripts/console_hardware.py', 'scripts/console_memory.py', 'scripts/console_video.py', 'scripts/requirements-console.txt')
 $consoleInspection += 'scripts/windows_amd_hardware.py', 'scripts/windows_gpu_hardware.py'
 $consoleFiles = @('scripts/console_state.py', 'scripts/console_radiance.py', 'scripts/launcher-capabilities.json',
                   'scripts/check-recall-worker.py', 'scripts/windows/recall-strategy.ps1')
-foreach ($name in '__init__.py', 'config.py', 'keep_bands.py', 'plan.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py', 'working_set_pins.py', 'update_check.py') {
+foreach ($name in '__init__.py', 'config.py', 'diffusion.py', 'keep_bands.py', 'plan.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py', 'working_set_pins.py', 'update_check.py') {
     $consoleFiles += 'scripts/launcher/' + $name
 }
 foreach ($name in '__init__.py', 'reader.py', 'schema.py', 'layouts.py', 'formats.py', 'framing.py', 'file_io.py', 'LICENSE', 'PROVENANCE.json') {

@@ -2,8 +2,8 @@
 <html lang="zh-CN"><head>
 <meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><meta name="color-scheme" content="dark light"/>
 <title>KVMem · 运行监控</title><link rel="icon" href="data:,"/><link rel="stylesheet" href="/monitor/monitor.css"/><link rel="stylesheet" href="/monitor/launcher.css"/><script src="/monitor/i18n.js" defer></script><script src="/monitor/monitor.js" defer></script><script src="/monitor/launcher.js" defer></script>
-<link rel="stylesheet" href="/monitor/console-shell.css"/><link rel="stylesheet" href="/monitor/logs.css"/><script src="/monitor/logs.js" defer></script><script src="/monitor/console-shell.js" defer></script></head><body><div id="app" data-theme="dark">
-<header class="s-header"><span class="s-brand">KVMem</span><nav class="s-nav" aria-label="主导航"><button data-page="config" aria-pressed="false" aria-label="启动配置"><span class="s-nav-full">启动配置</span><span class="s-nav-short" aria-hidden="true">配置</span></button><button data-page="chat" aria-pressed="false">聊天</button><button data-page="monitor" aria-pressed="true">监控</button><button data-page="logs" aria-pressed="false">后台日志</button><button data-page="about" aria-pressed="false">关于</button></nav><div class="s-header-tools"><span class="s-status" role="status" data-connection>正在连接</span><details class="s-appearance" open><summary aria-label="外观设置" title="外观设置"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 7h9m4 0h3M4 17h3m4 0h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></summary><div class="s-appearance-options"><label><span>布局密度</span><select aria-label="布局密度" data-density-select><option value="comfortable">布局：舒适</option><option value="compact">布局：紧凑</option></select></label><label><span>颜色主题</span><select aria-label="颜色主题" data-theme-select><option value="dark">极夜</option><option value="blue">蓝图</option><option value="system">跟随系统</option></select></label><label><span>语言</span><select aria-label="语言" data-language-select><option value="zh-CN">中文</option><option value="en">English</option></select></label></div></details><a href="../" target="_blank" rel="noopener" data-chat-link>聊天 ↗</a></div></header>
+<link rel="stylesheet" href="/monitor/console-shell.css"/><link rel="stylesheet" href="/monitor/logs.css"/><script src="/monitor/logs.js" defer></script><link rel="stylesheet" href="/monitor/video.css"/><script src="/monitor/video.js" defer></script><script src="/monitor/console-shell.js" defer></script></head><body><div id="app" data-theme="dark">
+<header class="s-header"><span class="s-brand">KVMem</span><nav class="s-nav" aria-label="主导航"><button data-page="config" aria-pressed="false" aria-label="启动配置"><span class="s-nav-full">启动配置</span><span class="s-nav-short" aria-hidden="true">配置</span></button><button data-page="chat" aria-pressed="false">聊天</button><button data-page="video" aria-pressed="false" hidden>视频</button><button data-page="monitor" aria-pressed="true">监控</button><button data-page="logs" aria-pressed="false">后台日志</button><button data-page="about" aria-pressed="false">关于</button></nav><div class="s-header-tools"><span class="s-status" role="status" data-connection>正在连接</span><details class="s-appearance" open><summary aria-label="外观设置" title="外观设置"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 7h9m4 0h3M4 17h3m4 0h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></summary><div class="s-appearance-options"><label><span>布局密度</span><select aria-label="布局密度" data-density-select><option value="comfortable">布局：舒适</option><option value="compact">布局：紧凑</option></select></label><label><span>颜色主题</span><select aria-label="颜色主题" data-theme-select><option value="dark">极夜</option><option value="blue">蓝图</option><option value="system">跟随系统</option></select></label><label><span>语言</span><select aria-label="语言" data-language-select><option value="zh-CN">中文</option><option value="en">English</option></select></label></div></details><a href="../" target="_blank" rel="noopener" data-chat-link>聊天 ↗</a></div></header>
 <aside class="s-ui-pending" data-ui-pending role="status">
 <p lang="zh-CN">界面尚未初始化。如果此提示持续显示，请刷新页面；仍无法操作时，请重启控制台或完整更新启动包。</p>
 <p lang="en">The interface has not initialized yet. If this message remains, refresh the page. If controls still do not respond, restart the console or update the complete startup package.</p>
@@ -81,6 +81,58 @@
 <details class="s-cache-details"><summary>缓存详情</summary><dl class="s-facts"><dt>空闲保留会话</dt><dd data-value="sessions">未采集</dd><dt data-value="history-label">历史命中 / 淘汰</dt><dd data-value="history">未采集</dd><dt data-value="cache-disk-label">缓存读取 · MiB/s</dt><dd data-value="disk">—</dd></dl><dl class="s-facts" data-cache-metrics></dl><p class="s-note-text s-muted" data-value="cache-age"></p></details></section></div>
 <section class="s-card s-native-metrics" data-backend-metrics hidden><details><summary>引擎统计</summary><div data-backend-sections></div></details></section>
 <footer class="s-footer"><span data-footer>连接到当前 KVMem 服务</span><span>KVMem</span></footer>
+</main>
+<main class="s-video" data-view="video" hidden>
+  <header><h1>Wan2.2 TI2V-5B</h1><span id="v-hardware"></span></header>
+  <details id="v-setup"><summary><span id="v-model"></span></summary><div id="v-files"></div></details>
+  <div class="v-grid">
+    <form id="v-form">
+      <div class="v-mode">
+        <label><input type="radio" name="mode" value="t2v" checked>文生视频</label>
+        <label><input type="radio" name="mode" value="i2v">图生视频</label>
+      </div>
+      <label id="v-reference" hidden>起始帧<input type="file" accept="image/png,image/jpeg,image/webp" disabled><img alt="起始帧" hidden></label>
+      <label>提示词<textarea name="prompt" rows="4" required maxlength="8192" placeholder="描述主体、动作和镜头运动"></textarea></label>
+      <label>反向提示词<textarea name="negative_prompt" rows="2" maxlength="8192"></textarea></label>
+      <div class="v-fields">
+        <label>分辨率<select name="size">
+          <option>512 × 288</option><option selected>832 × 480</option><option>1280 × 704</option>
+          <option>512 × 512</option><option>480 × 832</option><option>704 × 1280</option>
+        </select></label>
+        <label>帧数<input type="number" name="num_frames" min="5" max="121" step="4" value="33" required></label>
+        <label>帧率 (FPS)<input type="number" name="fps" min="1" max="60" value="16" required></label>
+        <label>种子（-1 随机）<input type="number" name="seed" min="-1" max="4294967295" value="-1" required></label>
+        <label>采样步数<input type="number" name="steps" min="1" max="100" value="20" required></label>
+        <label>CFG<input type="number" name="cfg_scale" min="1" max="30" step="any" value="6" required></label>
+      </div>
+      <details><summary>采样与内存设置</summary>
+        <div class="v-fields">
+          <label>采样器<select name="sampler"><option value="euler">Euler</option><option value="heun">Heun</option><option value="dpm++2m">DPM++ 2M</option></select></label>
+          <label>Flow shift<input type="number" name="flow_shift" min="0.1" max="30" step="any" value="3" required></label>
+          <label>权重存放<select name="offload"><option value="auto">自动</option><option value="cpu">CPU</option><option value="disk">磁盘</option></select></label>
+          <label>显存 (GiB)<input type="number" name="max_vram" min="0" max="1024" step="any" value="0" required></label>
+          <label>内存 (GiB)<input type="number" name="max_ram" min="0" max="16384" step="any" value="0" required></label>
+        </div>
+        <small>显存填 0 自动预留 1 GiB，内存填 0 使用后端默认值。</small>
+        <label class="v-check"><input name="vae_tiling" type="checkbox" checked>VAE 时空分块</label>
+        <label class="v-check"><input name="exclusive" type="checkbox">与本控制台的语言服务互斥</label>
+      </details>
+      <button type="submit" disabled><span>生成视频</span><span id="v-duration"></span></button>
+    </form>
+    <section id="v-results">
+      <div class="v-player">
+        <video controls playsinline loop hidden></video>
+        <div id="v-state"><strong id="v-stage"></strong><progress hidden></progress><span id="v-error"></span></div>
+      </div>
+      <div id="v-meta"></div>
+      <div id="v-actions" hidden>
+        <button id="v-cancel">取消任务</button><button id="v-reuse">复用参数</button>
+        <a id="v-download">下载 WebM</a><button id="v-delete">删除</button>
+      </div>
+      <h2>视频任务</h2><div id="v-history"></div>
+    </section>
+  </div>
+  <div role="alert" id="v-alert" hidden></div>
 </main>
 <main class="s-log-page" data-view="logs" hidden>
 <div class="s-log-heading"><div><h1 data-log-label="title">后台日志</h1><p data-log-label="subtitle">当前引擎的运行输出</p></div><div class="s-log-actions"><button class="s-button" data-log-pause aria-pressed="false">暂停刷新</button><button class="s-button" data-log-export disabled data-log-label="export">导出日志</button></div></div>

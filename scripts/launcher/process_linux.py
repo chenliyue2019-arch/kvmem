@@ -14,15 +14,15 @@ import time
 
 
 class OwnedProcess:
-    def __init__(self, script, log, env=None):
+    def __init__(self, script, log, env=None, *, args=(), cwd=None):
         read_fd, self.control_fd = os.pipe()
         status_read, status_write = os.pipe()
         self.supervisor = None
         try:
             self.supervisor = subprocess.Popen(
                 [sys.executable, str(Path(__file__).resolve()), '--supervise',
-                 str(read_fd), str(status_write), str(script)],
-                stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env,
+                 str(read_fd), str(status_write), str(script), *args],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env, cwd=cwd,
                 close_fds=True, pass_fds=(read_fd, status_write), start_new_session=True)
         finally:
             os.close(read_fd)
@@ -81,7 +81,7 @@ def _group_signal(pid, sig):
         pass
 
 
-def supervise(read_fd, status_fd, script):
+def supervise(read_fd, status_fd, script, *args):
     stop = False
     child = None
 
@@ -92,7 +92,7 @@ def supervise(read_fd, status_fd, script):
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, request_stop)
     try:
-        child = subprocess.Popen([script], stdin=subprocess.DEVNULL,
+        child = subprocess.Popen([script, *args], stdin=subprocess.DEVNULL,
                                  close_fds=True, start_new_session=True)
         os.write(status_fd, json.dumps({'pid': child.pid, 'start_time': _start_time(child.pid)}).encode())
         os.close(status_fd)
@@ -135,7 +135,7 @@ def supervise(read_fd, status_fd, script):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 5 or sys.argv[1] != '--supervise':
+    if len(sys.argv) < 5 or sys.argv[1] != '--supervise':
         raise SystemExit('This internal supervisor requires a controller pipe')
-    code = supervise(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4])
+    code = supervise(int(sys.argv[2]), int(sys.argv[3]), *sys.argv[4:])
     raise SystemExit(code if code >= 0 else 128 - code)

@@ -235,6 +235,7 @@ python scripts/prepare-backends.py --check
 | 主题 | 文档入口 |
 | --- | --- |
 | 启动与控制台 | [Windows](docs/windows-one-click.md) · [Linux](docs/linux-launcher.md) · [控制台](docs/unified-console.md) |
+| 视频生成 | [Wan2.2 TI2V-5B 文生视频和图生视频（Linux AMD HIP）](docs/wan22-video.md) |
 | 后端与调优 | [运行指南](docs/multi-backend.md) · [后端差异](docs/multi-backend-differences.md) · [PolyStrata](docs/polystrata-integration.md) · [Qwen3.5 Dense](docs/qwen35-dense-family.md) · [Bonsai](docs/bonsai-integration.md) · [ROCm](docs/rocm.md) |
 | AMD Radiance | [接入指南](docs/radiance-integration.md) · [性能对比](docs/radiance/PERFORMANCE-COMPARISON.md) · [执行开销](docs/radiance-execution-overhead-20261107.md) |
 | KV 内存架构 | [系统架构](docs/architecture.md) · [图召回](docs/graph-recall.md) · [RAM / SSD 分层](docs/active-kv-tiering.md) · [内存契约](docs/memory-backend-contract.md) |

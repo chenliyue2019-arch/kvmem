@@ -235,6 +235,7 @@ Building only PolyStrata on Linux? Follow the [CUDA build and API smoke test](do
 | Topic | Guides |
 | --- | --- |
 | Startup & Console | [Windows](docs/windows-one-click.md) · [Linux](docs/linux-launcher.md) · [Console](docs/unified-console.md) |
+| Video generation | [Wan2.2 TI2V-5B text and image to video on Linux AMD HIP](docs/wan22-video.md) |
 | Backends & Tuning | [Runtime](docs/multi-backend.md) · [Differences](docs/multi-backend-differences.md) · [PolyStrata](docs/polystrata-integration.md) · [Qwen3.5 Dense](docs/qwen35-dense-family.md) · [Bonsai](docs/bonsai-integration.md) · [ROCm](docs/rocm.md) |
 | AMD Radiance | [Integration](docs/radiance-integration.md) · [Comparisons](docs/radiance/PERFORMANCE-COMPARISON.md) · [Overhead](docs/radiance-execution-overhead-20261107.md) |
 | KV Memory Design | [Architecture](docs/architecture.md) · [Graph recall](docs/graph-recall.md) · [RAM / SSD tiering](docs/active-kv-tiering.md) · [Contract](docs/memory-backend-contract.md) |

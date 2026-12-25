@@ -40,19 +40,19 @@ $files = @('START-HERE-CN.bat', 'START-HERE-EN.bat', 'scripts/local-console.py',
            'scripts/windows/describe-launch-json.ps1', 'scripts/windows/start-backend.ps1',
            'scripts/windows/start-ninfer.ps1', 'scripts/windows/start-dflash2.ps1','scripts/windows/start-polystrata.ps1','tools/polystrata/server.py','tools/polystrata/assets.py',
            'scripts/windows/native-process.ps1', 'scripts/windows/query-scoring.ps1', 'scripts/windows/token-settings.ps1', 'scripts/windows/select-model.ps1', 'scripts/speculative-capabilities.json')
-$files += 'scripts/model_health.py', 'scripts/console_hardware.py', 'scripts/console_memory.py', 'scripts/requirements-console.txt'
+$files += 'scripts/model_health.py', 'scripts/console_hardware.py', 'scripts/console_memory.py', 'scripts/console_video.py', 'scripts/requirements-console.txt'
 $files += 'scripts/windows_amd_hardware.py', 'scripts/windows_gpu_hardware.py'
 $files += 'scripts/launcher-capabilities.json'
 $files += 'scripts/check-recall-worker.py', 'scripts/windows/recall-strategy.ps1'
 $files += 'backends/radiance/tools/inspect_rad.py', 'backends/radiance/tools/draft_control.py'
-foreach ($name in '__init__.py', 'config.py', 'keep_bands.py', 'plan.py', 'radiance.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py', 'working_set_pins.py', 'update_check.py') {
+foreach ($name in '__init__.py', 'config.py', 'diffusion.py', 'keep_bands.py', 'plan.py', 'radiance.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py', 'working_set_pins.py', 'update_check.py') {
     $files += 'scripts/launcher/' + $name
 }
 foreach ($name in '__init__.py', 'reader.py', 'schema.py', 'layouts.py', 'formats.py', 'framing.py', 'file_io.py', 'LICENSE', 'PROVENANCE.json') {
     $files += 'scripts/model_health_ninfer/' + $name
 }
 foreach ($name in 'index.html', 'monitor.css', 'monitor.js', 'i18n.js', 'launcher.css', 'launcher.js',
-                  'Strata-LICENSE.txt', 'Outfit-OFL.txt', 'outfit-latin-wght.woff2', 'console-shell.js', 'console-shell.css', 'history-export.html', 'logs.js', 'logs.css') {
+                  'Strata-LICENSE.txt', 'Outfit-OFL.txt', 'outfit-latin-wght.woff2', 'console-shell.js', 'console-shell.css', 'history-export.html', 'logs.js', 'logs.css', 'video.js', 'video.css') {
     $files += 'ui/monitor/' + $name
 }
 if ($Backend -eq 'ninfer') {
