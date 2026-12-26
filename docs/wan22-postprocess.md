@@ -1,0 +1,105 @@
+# Wan2.2 本地音效与 2 倍插帧验证（Linux AMD HIP）
+
+[视频控制台](wan22-video.md) 导出无声 WebM 后，运行 `tools/wan22/postprocess.py` 生成独立的 H.264 / AAC MP4。每次传入一个 Wan 短片，原片保留。先让 Wan 进程退出，再从原片提取 MMAudio 条件，音频推理结束后切换到 RIFE 4.25 标准版。整个后处理在一个进程内串行使用同一张独显。
+
+## 独立环境
+
+以下命令在仓库根目录执行。示例使用 Python 3.12、RX 9070 XT 和 AMD 的 ROCm 10.0 wheel。其他设备需要匹配自己的 PyTorch 和 GPU 架构。`work` 指向本地依赖和权重目录。
+
+```bash
+work="$HOME/.local/share/kvmem/wan22-post"
+mkdir -p "$work/rife425" "$work/models"
+python3.12 -m venv "$work/venv"
+source "$work/venv/bin/activate"
+export ROCR_VISIBLE_DEVICES=0
+export ROCM_SDK_TARGET_FAMILY=gfx1201
+python -m pip install --extra-index-url https://stable.repo.amd.com/rocm/whl-next/ \
+  'torch[device-gfx1201]==2.13.0+rocm10.0.0' 'torchvision[device-gfx1201]==0.28.0+rocm10.0.0'
+python -m pip install -r tools/wan22/requirements.txt
+
+git clone https://github.com/hkchengrex/MMAudio.git "$work/MMAudio"
+git -C "$work/MMAudio" checkout --detach 974010a026c731054592d8f777218bd9d85a6c24
+rife=https://raw.githubusercontent.com/HolyWu/vs-rife/3488617283db7c428a83ba4a19382285da698b6a/vsrife
+wget -P "$work/rife425" "$rife/IFNet_HDv3_v4_25.py" "$rife/warplayer.py"
+```
+
+使用 [MMAudio 源码](https://github.com/hkchengrex/MMAudio/tree/974010a026c731054592d8f777218bd9d85a6c24) 中的推理模块和 [vs-rife 的网络定义](https://github.com/HolyWu/vs-rife/tree/3488617283db7c428a83ba4a19382285da698b6a/vsrife)。MMAudio 检查点采用 [CC BY-NC 4.0](https://huggingface.co/hkchengrex/MMAudio)，[Practical-RIFE](https://github.com/hzwer/Practical-RIFE) 的作者将链接的模型标为 MIT。
+
+```bash
+mma=https://huggingface.co/hkchengrex/MMAudio/resolve/eb13a1a98fdbec91753775c57b074ccdfc60587c
+clip=https://huggingface.co/apple/DFN5B-CLIP-ViT-H-14-378/resolve/01b771ed0d1395ca5ffdd279897d665ebe00dfd2
+vocoder=https://huggingface.co/nvidia/bigvgan_v2_44khz_128band_512x/resolve/95a9d1dcb12906c03edd938d77b9333d6ded7dfb
+wget -c -P "$work/models" "$mma/weights/mmaudio_large_44k_v2.pth" \
+  "$mma/ext_weights/v1-44.pth" "$mma/ext_weights/synchformer_state_dict.pth" \
+  "$clip/open_clip_config.json" "$clip/open_clip_pytorch_model.bin" \
+  "$vocoder/config.json" "$vocoder/bigvgan_generator.pt" \
+  https://github.com/HolyWu/vs-rife/releases/download/model/flownet_v4.25.pkl
+```
+
+在 `$work` 目录下核对文件，下面的子 Shell 结束后返回仓库根目录。
+
+```bash
+(
+  cd "$work" || exit 1
+  sha256sum --check <<'SUMS'
+faf8e6ef4579b1049011a8e4139fb4e790ec220bd6ecab75f5acb8d01d1456b2  rife425/IFNet_HDv3_v4_25.py
+f17b5aea73676c059b4c155852217c954d5b4eb19cc08eff40b43edd6055ab73  rife425/warplayer.py
+a6bf693424fbd4ce0244fff8c412347714d5ac586e28dbeffadfa0f2b647af74  models/mmaudio_large_44k_v2.pth
+ab6cc15dc31947675f75c950c41f4dcfd0d6d1817555ac871f809ec388e4651a  models/v1-44.pth
+8aff082f2df5c3bc52759db0c865c7ee772ae6400b860d1b7e90413f2defb67c  models/synchformer_state_dict.pth
+e043bd1129b97d3afc77eef2e8bfda940af588dabf2cbaacc21e956345402f67  models/open_clip_config.json
+c07a17b547d461c60a3cce5062b26bf8545b13de602c4c59d8490361eb716033  models/open_clip_pytorch_model.bin
+65b7f487bfaf15256056a75f6667ef5f640214c981922a111927873705ea4ddb  models/config.json
+d9fe7ec6bd0b44ed9d66973d5012d8181c1570b01e5c72df51973e241dccd357  models/bigvgan_generator.pt
+6615790efd627772917205db291f51cd392528a157ecbb2ecaeec3bff8eb6de2  models/flownet_v4.25.pkl
+SUMS
+)
+```
+
+## 运行和计时
+
+```bash
+export PYTHONPATH="$work:$work/MMAudio"
+export HF_HUB_OFFLINE=1
+export ROCR_VISIBLE_DEVICES=0
+python tools/wan22/postprocess.py input.webm output.mp4 --models "$work/models" \
+  --prompt 'Small waves lapping against a sailboat, distant seagulls and a light breeze' \
+  --steps 25 --seed 42
+```
+
+- 支持从零开始、固定整数帧率、最多 121 帧、0.64 至 8 秒的控制台短片。同步网络至少需要 16 个 25 Hz 样本。8 秒为本次单段处理的上限。源帧在 CPU 上缓存，送往 GPU 的画面按批次或相邻帧对处理。
+- 使用原始视频的 8 Hz CLIP 与 25 Hz Synchformer 输入，按 `帧数 / FPS` 确定音频长度。44.1 kHz 单声道波形裁至最近的整数采样点。每对相邻帧之间预测一帧，遇到大幅跳切则保持前帧。片尾多显示半个原帧间隔，输出帧数和 FPS 同时加倍。
+- `--cycles 6` 连续处理六轮，保留最后一份输出。每轮重新提取特征、生成音频、插帧和编码，复用解码后的源视频、预处理输入和 CPU 权重。`--reference` 开启对照路径，音频阶段同时加载全部音频组件，正负条件分开推理，RIFE 使用参考 FP32 前向。两条路径共用权重准备、输入、编码和计时逻辑。
+- 每个阶段前后同步 GPU。输出 JSON 行中的 `seconds` 为耗时，`end` 为单调时钟秒数，`allocated`、`reserved` 分别为 PyTorch 当阶段分配与保留的峰值字节。可加 `--vram-file /sys/bus/pci/devices/0000:03:00.0/mem_info_vram_used` 每 20 ms 采样一次整卡显存，按实际 PCI 地址替换。`vram_final` 在 Python 退出前读取，仍包含 HIP 上下文。
+
+## RX 9070 XT 实测
+
+Linux，RX 9070 XT（gfx1201，16,304 MiB），Ryzen 7 9700X，约 60 GiB 主机内存。PyTorch 2.13.0 + ROCm 10.0，使用一张独显。MMAudio Large 44K V2 采用 BF16、Euler 25 步、CFG 4.5、种子 42。RIFE 4.25 采用原分辨率、时间点 0.5。音画统一以 H.264 CRF 16、veryfast 和 44.1 kHz AAC 导出。
+
+主样片为 1280 × 704、121 帧、24 FPS 的单镜头，输出 242 帧、48 FPS、约 5.042 秒。两条路径各启动一个新进程运行六轮，热运行取后五轮中位数。另启动进程单次处理，外部计时包括导入、读片、权重准备、首次推理、编码和进程退出。文件页缓存及驱动编译缓存均已预热。每约 20 ms 从进程外读取 AMD 驱动整卡显存和进程 RSS，短暂峰值可能落在采样间隔内。
+
+| 指标 | 对照 | 优化 |
+| --- | ---: | ---: |
+| 六轮整卡显存采样峰值 | 6.92 GiB | 2.91 GiB |
+| 六轮进程 RSS 采样峰值 | 9.09 GiB | 8.90 GiB |
+| 音频阶段 PyTorch 分配峰值 | 6033 MiB | 2160 MiB |
+| 插帧阶段 PyTorch 分配峰值 | 824 MiB | 372 MiB |
+| 音频阶段，含组件加载与释放 | 2.229 s | 1.952 s |
+| 音频组件累计上卡时间 | 151 ms | 192 ms |
+| 音频完成至 RIFE 就绪 | 106 ms | 24 ms |
+| RIFE 编码完成至下一轮首个音频组件就绪 | 164 ms | 68 ms |
+| 插帧和 MP4 编码 | 1.358 s | 0.989 s |
+| 热运行完整一轮 | 3.669 s | 2.960 s |
+| 独立进程一次处理 | 11.75 s | 11.51 s |
+
+两项切换时间以相邻阶段的 `end` 相减，包含前一阶段释放和下一阶段加载。优化版先加载 CLIP，随后按需加载 Synchformer、MMAudio 主网络和解码器。分段传输使累计上卡时间增加约 41 ms，换来约 58% 的整卡峰值降幅。切换与上卡时长和各阶段有重叠，不能再加到总耗时上。进程退出前优化版仍占约 721 MiB 整卡显存，退出后回到约 57 MiB。后五轮 PyTorch 的分配峰值稳定。
+
+优化版单次启动另两次复测为 11.49 和 11.56 秒。六轮中首轮在完成权重准备后用时 6.11 秒，后五轮为 2.958–2.964 秒。复用同一进程的收益主要来自主机权重、运行时和 GPU 算子预热。每次单独调用命令行需计入约 11.5 秒的完整成本。
+
+### 优化取舍与校验
+
+- 权重从本地文件映射到 CPU，跳过大模型参数的随机初始化。推理后重新绑定主机上的原始权重，省去将整套权重从 GPU 写回 CPU 的开销。MMAudio 正负条件在同一批次执行，步数和引导强度固定。对同一短片测试 CLIP 批量 4、5、8、10、20、40，批量 4 的热运行约 0.48 秒，批量 8 约 0.51 秒。Synchformer 批量 4、7、14 的热运行在 0.13–0.14 秒之间，选择显存较低的 4。
+- RIFE 复用相邻帧的编码特征，将双向 RGB 与特征采样合并，卷积使用 FP16，坐标计算和光流重采样保留 FP32。CPU 同时编码，队列上限为两帧。单独测量主样片 120 对相邻帧的插帧吞吐，含图像传输与取回，对照为 92 对/秒，优化为 131 对/秒。编码前原始帧逐帧一致，插入帧与 FP32 的平均绝对差为 0.050/255，99% 分位为 1/255，最大为 20/255。
+- 逐帧解码 MP4 并核验时间戳。主样片输出 222338 个音频采样点，两条轨道起始时间均为零，时长差约 11 微秒。另一段 832 × 480、33 帧、16 FPS 的短片输出 66 帧、32 FPS，时长差约 6 微秒，三轮热运行中位数 1.37 秒，整卡峰值 2.87 GiB。音频均非静音，解码采样绝对峰值低于 1。时间戳校验只反映封装对齐，拟音与具体动作的匹配需要回听。
+- 同种子复测，主样片的视频流一致。多次音频输出中有一次的解码波形与其余结果相关系数约 0.993，平均绝对差约 0.0011（满幅为 1）。需要逐样本复用时请保存成片。
+- 另用控制台 API 从头生成 832 × 480、33 帧、16 FPS、20 步的帆船视频，再启动独立进程做后处理。Wan 用时 64.91 秒，API 报告完成约 24 ms 后采样到显存回落至 57 MiB，约 4.08 秒后首次观测到新进程显存增长。后处理进程用时 9.67 秒，从提交到验证脚本退出共 74.88 秒，整卡峰值 14.97 GiB 出现在 Wan 阶段。该次联调使用 CLIP 批量 8，最终批量 4 在同一原片上单独复测为 9.57 秒。

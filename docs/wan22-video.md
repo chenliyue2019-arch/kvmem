@@ -1,6 +1,6 @@
 # Wan2.2 TI2V-5B 视频生成（Linux AMD HIP）
 
-在 KVMem 本地控制台打开「视频」即可使用同一套模型进行文生视频或图生视频。输出为无声 WebM。控制台通过独立的 stable-diffusion.cpp 进程执行推理，每次运行一个任务，退出进程后释放 GPU 资源。视频权重、采样和 VAE 计算由 stable-diffusion.cpp 管理，语言模型的 KV 缓存配置只用于语言服务。
+在 KVMem 本地控制台打开「视频」即可使用同一套模型进行文生视频或图生视频。输出为无声 WebM。需要音效和 2 倍插帧时，可用[独立后处理工具](wan22-postprocess.md)导出有声 MP4。控制台通过独立的 stable-diffusion.cpp 进程执行推理，每次运行一个任务，退出进程后释放 GPU 资源。视频权重、采样和 VAE 计算由 stable-diffusion.cpp 管理，语言模型的 KV 缓存配置只用于语言服务。
 
 ## 从源码启动
 
