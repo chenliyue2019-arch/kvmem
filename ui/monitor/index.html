@@ -113,10 +113,22 @@
           <label>显存 (GiB)<input type="number" name="max_vram" min="0" max="1024" step="any" value="0" required></label>
           <label>内存 (GiB)<input type="number" name="max_ram" min="0" max="16384" step="any" value="0" required></label>
         </div>
-        <small>显存填 0 自动预留 1 GiB，内存填 0 使用后端默认值。</small>
+        <small>显存填 0 自动预留 1 GiB，自动放置且保留后处理缓存时预留 3 GiB。内存填 0 使用后端默认值。</small>
         <label class="v-check"><input name="vae_tiling" type="checkbox" checked>VAE 时空分块</label>
         <label class="v-check"><input name="exclusive" type="checkbox">与本控制台的语言服务互斥</label>
       </details>
+      <fieldset id="v-post">
+        <legend>音效与插帧</legend>
+        <div class="v-options">
+          <label><input name="audio" type="checkbox"><span>生成音效</span><small>MMAudio Large 44K V2</small></label>
+          <label><input name="interpolate" type="checkbox"><span>2 倍插帧</span><small>RIFE 4.25</small></label>
+        </div>
+        <div id="v-audio" hidden>
+          <label>音效提示词<textarea name="audio_prompt" rows="2" maxlength="8192" placeholder="描述环境声或动作声，留空按画面生成"></textarea></label>
+          <label>音频步数<input type="number" name="audio_steps" min="1" max="100" value="25" required></label>
+        </div>
+        <small class="v-invalid" id="v-post-note" hidden></small>
+      </fieldset>
       <button type="submit" disabled><span>生成视频</span><span id="v-duration"></span></button>
     </form>
     <section id="v-results">
@@ -127,8 +139,18 @@
       <div id="v-meta"></div>
       <div id="v-actions" hidden>
         <button id="v-cancel">取消任务</button><button id="v-reuse">复用参数</button>
-        <a id="v-download">下载 WebM</a><button id="v-delete">删除</button>
+        <a id="v-download"></a><a id="v-original">下载原片</a>
+        <button id="v-reprocess">按当前设置处理原片</button><button id="v-delete">删除</button>
       </div>
+      <details id="v-cache">
+        <summary><span>后处理进程缓存</span> · <small id="v-cache-status"></small></summary>
+        <div class="v-cache-controls">
+          <label>空闲释放时间（秒）<input id="v-idle" type="number" min="0" max="86400" required></label>
+          <button id="v-save">保存</button><button id="v-release">立即释放</button>
+        </div>
+        <small>默认 120 秒。填 0 在每次任务完成后立即释放。</small>
+        <small id="v-saved" role="status"></small>
+      </details>
       <h2>视频任务</h2><div id="v-history"></div>
     </section>
   </div>

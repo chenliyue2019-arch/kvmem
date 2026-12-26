@@ -1,6 +1,6 @@
 # Wan2.2 TI2V-5B 视频生成（Linux AMD HIP）
 
-在 KVMem 本地控制台打开「视频」即可使用同一套模型进行文生视频或图生视频。输出为无声 WebM。需要音效和 2 倍插帧时，可用[独立后处理工具](wan22-postprocess.md)导出有声 MP4。控制台通过独立的 stable-diffusion.cpp 进程执行推理，每次运行一个任务，退出进程后释放 GPU 资源。视频权重、采样和 VAE 计算由 stable-diffusion.cpp 管理，语言模型的 KV 缓存配置只用于语言服务。
+在 KVMem 本地控制台打开「视频」，选择文生视频或图生视频。默认导出无声 WebM。安装[本地后处理环境](wan22-postprocess.md)后，可在同一页面独立启用 MMAudio Large 44K V2 音效和 RIFE 4.25 两倍插帧，导出 MP4 并保留原片。控制台每次运行一个视频任务。stable-diffusion.cpp 管理视频权重、采样和 VAE 计算，语言模型的 KV 缓存配置只用于语言服务。
 
 ## 从源码启动
 
@@ -44,9 +44,32 @@ scripts/linux/start-ui.sh --video-device ROCm0
 
 - 文生视频输入提示词。图生视频再选择一张 PNG、JPEG 或 WebP 起始帧，建议与目标宽高比一致。界面限制图片为 16 MiB。复用参数时需要重新选择起始帧。
 - 默认 832 × 480、33 帧、16 FPS、20 步、Euler、CFG 6、Flow shift 3。随机种子 `-1` 会在提交时转成实际种子。宽高为 32 的倍数，范围 128–1280，总像素最多 1280 × 704。帧数为 `4n+1`，范围 5–121。片长等于帧数除以 FPS。
-- 默认启用 VAE 时空分块。显存预算为 0 时按实时空闲显存预留 1 GiB，内存预算为 0 时使用后端默认值。正数预算的单位为 GiB，适用于后端管理的缓冲区，驱动和额外分配仍会占用内存。权重默认自动放置，`cpu` 和 `disk` 指定主机内存或按需从磁盘读取。计算仍使用所选 HIP 设备。
+- 默认启用 VAE 时空分块。显存预算为 0 时按实时空闲显存预留 1 GiB，自动放置且保留后处理缓存时预留 3 GiB。内存预算为 0 时使用后端默认值。正数预算的单位为 GiB，适用于后端管理的缓冲区，驱动和额外分配仍会占用内存。权重默认自动放置，`cpu` 和 `disk` 指定主机内存或按需从磁盘读取。计算仍使用所选 HIP 设备。
 - 勾选互斥模式时，请先停止本控制台管理的语言服务。排队和生成期间控制台会阻止启动语言服务。独立运行的其他进程仍可占用显存。若后端报告 GPU 分配失败，任务会返回 `error_code=insufficient_vram`。可等显存释放后复用参数，或减少帧数和分辨率。
-- 最多一个任务运行，四个任务等候。任务详情显示当前阶段进度。成功的 WebM 和含提示词、种子、耗时的 JSON 保存在控制台状态目录的 `videos/` 下。重启控制台时会恢复这些结果。最近一次后端日志为 `videos/video.log`。界面删除操作会同时删除对应结果和元数据。
+- 最多一个任务运行，四个任务等候。任务详情显示当前阶段进度。WebM、可选 MP4 和含提示词、种子、耗时的 JSON 保存在控制台状态目录的 `videos/` 下。重启控制台后可继续查看。日志为 `videos/video.log` 和 `videos/postprocess.log`。删除任务时一并清理对应文件。
+
+## 音效与插帧
+
+1. 按[安装说明](wan22-postprocess.md#独立环境)准备独立 Python 环境和权重。默认位置是 `${XDG_DATA_HOME:-$HOME/.local/share}/kvmem/wan22-post`。使用其他位置时，启动控制台加 `--video-post-dir /path/to/wan22-post`。该目录包含可执行的 Python 环境和第三方代码，请使用自己准备的可信目录。展开顶部模型状态可查看缺失的文件。
+2. 在「音效与插帧」中勾选所需功能。音效提示词可留空，也可描述环境声和动作声，例如 `Gentle waves lapping against the hull, light breeze, distant seabirds`。音频步数默认 25，范围 1–100，沿用视频种子。音效单段支持 0.64–8 秒。只插帧时适用 Wan 自身的时长范围。
+3. 点击「生成视频」，或选中历史任务再点击「按当前设置处理原片」。后者仅使用当前音效、插帧和互斥选项，直接处理该任务的原始 WebM。每次产生独立的历史记录，原片使用同目录硬链接共享。删除其中一条已完成记录仍可从其他记录下载原片。若新视频生成成功而后处理失败，可下载原片或修正设置后单独重试。
+
+| 生成音效 | 2 倍插帧 | 下载成片 | 33 帧、16 FPS 的输出 |
+| --- | --- | --- | --- |
+| 关 | 关 | VP8 WebM | 33 帧、16 FPS |
+| 开 | 关 | H.264 MP4，AAC 44.1 kHz 单声道 | 33 帧、16 FPS |
+| 关 | 开 | H.264 MP4 | 66 帧、32 FPS |
+| 开 | 开 | H.264 MP4，AAC 44.1 kHz 单声道 | 66 帧、32 FPS |
+
+四种模式片长均为 2.0625 秒。插帧会补充相邻帧之间的运动，大幅跳切时保持前一帧。音效以原始画面为条件。
+
+### 后处理进程缓存与显存
+
+展开预览下方的「后处理进程缓存」可查看已缓存的组件和释放倒计时。输入 **0–86400** 秒并保存，设置保存在控制台状态目录的 `video-post.json`，重启后沿用上次设置。默认 **120 秒**，0 表示每次完成就退出。运行中调整时限从本次后处理完成时起算，空闲时调整沿用上次完成时间。关闭网页后计时仍会继续。点击「立即释放」可提前结束空闲进程。
+
+Wan 进程退出后，后处理进程才开始推理。MMAudio 的 CLIP、Synchformer、主网络和解码器依次上卡，音频完成后再运行 RIFE。各阶段结束即卸载 GPU 权重，空闲时保留主机权重、运行时和 HIP 上下文。首次启用某个组件时才加载它。进程退出同时释放主机缓存和 HIP 上下文。
+
+下一次启动 Wan 前，控制台通过缓存进程查询当前逻辑 HIP 设备的空闲显存。手动指定预算时，空闲显存至少需要达到预算加 1 GiB，才能保留缓存。预算为 0 时，自动放置要求至少 15 GiB 空闲，CPU 或磁盘放置要求至少 9 GiB。空间不足或查询失败时提前释放缓存。自动放置且保留缓存时，向 sd-server 传入 `--max-vram -3`，由后端按加载时的空闲显存预留 3 GiB，给 VAE 解码和驱动分配留出余量。若仍发生 Wan 显存不足且有缓存可回收，控制台回收后用相同种子自动重试一次。启动本控制台的语言服务时也会回收空闲缓存。后处理中的取消、错误或控制台退出会终止受管进程。
 
 ## 本地控制台 API
 
@@ -81,12 +104,23 @@ while True:
 
 `POST /v1/videos` 接受 JSON，返回 HTTP 202。请求体上限 24 MiB。图生视频通过 `init_image` 提交 `data:image/png;base64,...` 等图片数据 URL。其他可选字段为 `model`（`wan2.2-ti2v-5b`）、`negative_prompt`、`fps`、`sampler`、`cfg_scale`、`flow_shift`、`vae_tiling`、`max_vram`、`max_ram`、`offload`、`exclusive`。
 
+后处理字段为 `audio` 和 `interpolate`（布尔，默认 `false`）、`audio_prompt`（默认空字符串）和 `audio_steps`（默认 25）。可将以下 JSON 并入生成请求，也可直接提交到已有任务的 `/postprocess` 路径。后者还接受 `exclusive`，返回新任务 ID。
+
+```json
+{"audio": true, "audio_prompt": "Gentle waves, distant seabirds", "audio_steps": 25, "interpolate": true}
+```
+
+`options` 记录原片参数，`format` 表示下载格式。旧记录缺少该字段时使用 `webm`。成片的 `post` 包含 `frames`、`fps`、`samples`、`seconds` 和 `reused`。`reused` 标记是否复用进程，进程内按需追加模型。`samples` 为 0 时成片只有视频轨。处理 MP4 时请将示例中的保存后缀改为 `.mp4`。
+
 | 方法与路径 | 用途 |
 | --- | --- |
-| `GET /api/video/config` | 后端和权重状态 |
+| `GET /api/video/config` | 后端和权重状态，`post` 中包含缺失组件、缓存状态、空闲时限和剩余秒数 |
+| `POST /api/video/config` | `{"idle_seconds":120}` 保存时限，`{"release":true}` 释放空闲进程 |
 | `GET /v1/videos` | 按提交时间倒序的任务列表 |
 | `GET /v1/videos/{id}` | 参数、状态、阶段进度和错误 |
-| `GET /v1/videos/{id}/content` | 完成后的 `video/webm` |
+| `GET /v1/videos/{id}/content` | 完成后的 `video/webm` 或 `video/mp4`，支持单段字节范围 |
+| `GET /v1/videos/{id}/original` | 下载 WebM 原片，支持单段字节范围 |
+| `POST /v1/videos/{id}/postprocess` | 复用原片生成新成片，跳过 Wan |
 | `POST /v1/videos/{id}/cancel` | 取消排队或正在运行的任务 |
 | `DELETE /v1/videos/{id}` | 删除已完成、已取消或失败的任务 |
 

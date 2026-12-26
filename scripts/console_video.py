@@ -1,4 +1,4 @@
-"""Serial video generation on the console's GPU, with durable local WebM results."""
+"""Serial Wan generation and optional postprocessing on the console's GPU."""
 from collections import deque
 import http.client
 import json
@@ -7,20 +7,21 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 
-from launcher.diffusion import VideoBackend, launch, normalize_request, video_payload
+from launcher.diffusion import POST_DEFAULTS, VideoBackend, VideoMemoryError, launch, normalize_request, video_payload
 from console_memory import OOM
 
-JOB_PATH = re.compile(r'/v1/videos/(video_[0-9a-f]{24})(?:/(content|cancel))?')
+JOB_PATH = re.compile(r'/v1/videos/(video_[0-9a-f]{24})(?:/(content|original|cancel|postprocess))?')
 TERMINAL = ('completed', 'cancelled', 'failed')
 MAX_VIDEO_REQUEST = 24 * 1024 * 1024
 
 
-class VideoMemoryError(RuntimeError):
-    """A device allocation failed before the worker reported its stage error."""
+def valid_file(path, size):
+    return not path.is_symlink() and path.is_file() and size == path.stat().st_size
 
 
 def default_backend(root, worker=None, model_dir=None, device='ROCm0'):
@@ -34,7 +35,7 @@ def default_backend(root, worker=None, model_dir=None, device='ROCm0'):
 
 
 class VideoQueue:
-    def __init__(self, control, private_log, backend=None):
+    def __init__(self, control, private_log, backend=None, post_dir=None):
         self.control = control
         self.private_log = private_log
         self.backend = backend or default_backend(control.backend_root)
@@ -46,19 +47,30 @@ class VideoQueue:
         self.cancelled = threading.Event()
         self.closing = False
         self.lock = control.lock
+        self.post = None
+        if sys.platform == 'linux':
+            from launcher.video_post import PostProcessor
+            self.post = PostProcessor(control.state_dir, private_log, self.backend.device, post_dir)
         if self.directory.is_symlink():
             return
         for path in self.directory.glob('video_*.json'):
             if not JOB_PATH.fullmatch('/v1/videos/' + path.stem) or path.is_symlink():
                 continue
             try:
-                media = path.with_suffix('.webm')
                 record = json.loads(path.read_text(encoding='utf-8'))
-                if (isinstance(record, dict) and record.get('id') == path.stem and
-                        record.get('status') == 'completed' and isinstance(record.get('options'), dict) and
-                        isinstance(record.get('created'), (int, float)) and media.is_file() and
-                        not media.is_symlink() and record.get('bytes') == media.stat().st_size):
-                    self.records[path.stem] = record
+                if (not isinstance(record, dict) or record.get('id') != path.stem
+                        or not isinstance(record.get('options'), dict)
+                        or not isinstance(record.get('created'), (int, float))):
+                    continue
+                original = record.get('original_bytes', record.get('bytes'))
+                if not valid_file(path.with_suffix('.webm'), original):
+                    continue
+                if record.get('status') == 'completed':
+                    if record.get('format') == 'mp4' and not valid_file(path.with_suffix('.mp4'), record.get('bytes')):
+                        continue
+                elif record.get('status') != 'failed' or 'original_bytes' not in record:
+                    continue
+                self.records[path.stem] = record
             except (OSError, ValueError):
                 continue
 
@@ -66,6 +78,17 @@ class VideoQueue:
         with self.lock:
             if any(r['status'] not in TERMINAL and r['options']['exclusive'] for r in self.records.values()):
                 raise ValueError('An exclusive video job is queued or running')
+            if self.post:
+                self.post.release_idle()
+
+    def config(self):
+        return dict(self.backend.inspect(), post=self.post.inspect() if self.post else None)
+
+    def configure(self, data):
+        if not self.post:
+            raise ValueError('Video postprocessing requires Linux HIP')
+        self.post.configure(data)
+        return self.config()
 
     def snapshot(self, job_id=None):
         with self.lock:
@@ -75,11 +98,27 @@ class VideoQueue:
             return {'data': sorted((dict(r) for r in self.records.values()),
                                    key=lambda r: r['created'], reverse=True)}
 
-    def submit(self, data):
+    def submit(self, data, source_id=None):
+        if source_id:
+            with self.lock:
+                source = self.records.get(source_id)
+                if not source or (source['status'] != 'completed' and 'original_bytes' not in source):
+                    raise ValueError('Original video unavailable')
+            if not isinstance(data, dict) or data.keys() - POST_DEFAULTS.keys() - {'exclusive'}:
+                raise ValueError('Only postprocessing options and exclusive are accepted')
+            data = {**source['options'], **POST_DEFAULTS, **data}
         options, image = normalize_request(data)
-        if not self.backend.inspect()['ready']:
+        if options['audio'] or options['interpolate']:
+            if not self.post:
+                raise ValueError('Video postprocessing requires Linux HIP')
+            self.post.check(options)
+        elif source_id:
+            raise ValueError('Select audio or interpolation')
+        if not source_id and not self.backend.inspect()['ready']:
             raise ValueError('Check sd-server, Q6_K, UMT5 Q8_0 and Wan2.2 VAE in the Video tab')
         with self.lock:
+            if source_id and source_id not in self.records:
+                raise ValueError('Original video unavailable')
             if self.closing or len(self.pending) >= 4:
                 raise ValueError('Video queue is full or shutting down')
             if options['exclusive']:
@@ -92,6 +131,8 @@ class VideoQueue:
             job_id = 'video_' + secrets.token_hex(12)
             record = dict(id=job_id, created=time.time(), status='queued', options=options,
                           mode='i2v' if image else 't2v', progress={'stage': 'queued'})
+            if source_id:
+                record.update(source_id=source_id, mode=source.get('mode', 't2v'))
             self.records[job_id] = record
             self.pending.append((record, image))
             if self.thread is None:
@@ -119,18 +160,22 @@ class VideoQueue:
                 return None
             if record['status'] not in TERMINAL:
                 raise ValueError('Cancel this job before deleting it')
+            if any(r.get('source_id') == job_id and r['status'] not in TERMINAL for r in self.records.values()):
+                raise ValueError('Original video is in use')
             if self.directory.is_symlink():
                 raise ValueError('Invalid video directory')
-            for ext in ('.webm', '.json'):
+            for ext in ('.json', '.webm', '.mp4'):
                 (self.directory / (job_id + ext)).unlink(missing_ok=True)
             del self.records[job_id]
             return dict(id=job_id, deleted=True)
 
-    def content(self, job_id):
+    def content(self, job_id, original=False):
         with self.lock:
-            if self.records.get(job_id, {}).get('status') != 'completed':
+            record = self.records.get(job_id, {})
+            if record.get('status') != 'completed' and not (original and 'original_bytes' in record):
                 return None
-            path = self.directory / (job_id + '.webm')
+            suffix = '.mp4' if not original and record.get('format') == 'mp4' else '.webm'
+            path = self.directory / (job_id + suffix)
             if not self.directory.is_symlink() and path.is_file() and not path.is_symlink():
                 return path.open('rb')
 
@@ -144,6 +189,8 @@ class VideoQueue:
             thread = self.thread
         if thread:
             thread.join()
+        if self.post:
+            self.post.release_idle()
 
     def _progress(self, value):
         with self.lock:
@@ -164,25 +211,67 @@ class VideoQueue:
                     raise VideoMemoryError('Insufficient GPU memory. Free VRAM or reduce resolution and frames.') from error
                 raise
 
-    def _execute(self, record, image):
-        video = self._generate(record['options'], image)
-        if self.cancelled.is_set():
+    def _original(self, record, image, media):
+        if 'source_id' in record:
+            source = self.directory / (record['source_id'] + '.webm')
+            previous = self.records[record['source_id']]
+            if not valid_file(source, previous.get('original_bytes', previous.get('bytes'))):
+                raise ValueError('Original video unavailable')
+            # New variants share the immutable original and can be deleted independently.
+            os.link(source, media, follow_symlinks=False)
             return
-        completed = dict(record, status='completed', finished=time.time(), bytes=len(video))
+        options = record['options']
+        plan = self.post.wan_options(options) if self.post else options
+        try:
+            video = self._generate(plan, image)
+        except VideoMemoryError:
+            if self.cancelled.is_set() or not self.post or not self.post.release_idle():
+                raise
+            self._progress({'stage': 'loading'})
+            video = self._generate(options, image)
+        if not self.cancelled.is_set():
+            media.write_bytes(video)
+
+    def _execute(self, record, image):
+        options = record['options']
         with tempfile.TemporaryDirectory(dir=self.directory) as staging:
             media = Path(staging) / (record['id'] + '.webm')
             metadata = media.with_suffix('.json')
-            media.write_bytes(video)
+            self._original(record, image, media)
+            if self.cancelled.is_set():
+                return
+            files = [media]
+            completed = dict(record, status='completed', format='webm', bytes=media.stat().st_size)
+            if options['audio'] or options['interpolate']:
+                completed['original_bytes'] = completed['bytes']
+                try:
+                    result = self.post.run(media, options, self._progress, self.cancelled)
+                    if self.cancelled.is_set():
+                        return
+                    output = media.with_suffix('.mp4')
+                    completed.update(format='mp4', post=result, bytes=output.stat().st_size)
+                    files.append(output)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    if 'source_id' in record:
+                        raise
+                    # A costly Wan job succeeded. Keep its WebM available for a retry.
+                    completed.update(status='failed', error=str(error)[:512])
+                    if isinstance(error, VideoMemoryError):
+                        completed['error_code'] = 'insufficient_vram'
+            completed.update(finished=time.time(), progress={'stage': completed['status']})
             metadata.write_text(json.dumps(completed, ensure_ascii=False), encoding='utf-8')
             with self.lock:
                 if self.cancelled.is_set():
                     return
                 # Commit metadata last so recovery sees only complete results.
-                output = media.replace(self.directory / media.name)
+                published = []
                 try:
+                    for path in files:
+                        published.append(path.replace(self.directory / path.name))
                     metadata.replace(self.directory / metadata.name)
                 except OSError:
-                    output.unlink(missing_ok=True)
+                    for path in published:
+                        path.unlink(missing_ok=True)
                     raise
                 record.update(completed)
 

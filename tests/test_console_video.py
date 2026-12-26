@@ -4,6 +4,7 @@ import http.client
 import importlib.util
 import json
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import unittest
@@ -20,6 +21,22 @@ IMAGE = 'data:image/png;base64,' + base64.b64encode(b'\x89PNG\r\n\x1a\n').decode
 
 
 class VideoRequestTests(unittest.TestCase):
+    def test_postprocessing_is_optional_and_never_forwarded_to_wan(self):
+        options, _ = normalize_request(PROMPT)
+        self.assertFalse(options['audio'] or options['interpolate'])
+        self.assertEqual(options['audio_steps'], 25)
+        for frames, fps in [(5, 60), (121, 1)]:
+            data = dict(PROMPT, interpolate=True, num_frames=frames, fps=fps)
+            normalize_request(data)
+            with self.assertRaisesRegex(ValueError, 'MMAudio'):
+                normalize_request(dict(data, audio=True))
+        for invalid in [dict(audio=1), dict(interpolate='true'), dict(audio_steps=0),
+                        dict(audio_steps=101), dict(audio_prompt='a\0b'), dict(audio_prompt=None)]:
+            with self.subTest(invalid), self.assertRaises(ValueError):
+                normalize_request({**PROMPT, **invalid})
+        enhanced = dict(options, audio=True, audio_prompt='waves', interpolate=True)
+        self.assertEqual(video_payload(options, None), video_payload(enhanced, None))
+
     def test_parameters_and_image(self):
         options, image = normalize_request(dict(PROMPT, init_image=IMAGE, seed=0, num_frames=17, steps=5))
         self.assertNotIn('init_image', options)
@@ -92,10 +109,162 @@ class VideoQueueTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.backend = Mock()
+        self.backend.device = 'ROCm0'
         self.backend.inspect.return_value = {'ready': True}
-        self.control = console.Controller(console.ROOT, tmp.name, 0, video_backend=self.backend)
+        self.control = console.Controller(console.ROOT, tmp.name, 0, video_backend=self.backend,
+                                          video_post_dir=Path(tmp.name) / 'post')
         self.queue = self.control.video
         self.addCleanup(self.control.close)
+
+    def finish(self, options, source_id=None):
+        with self.queue.lock:
+            job = self.queue.submit(options, source_id)
+            thread = self.queue.thread
+        thread.join(4)
+        self.assertFalse(thread.is_alive())
+        return self.queue.snapshot(job['id'])
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux postprocessor')
+    def test_optional_files_and_cache_preferences(self):
+        self.assertEqual(self.queue.config()['post']['idle_seconds'], 120)
+        with self.assertRaisesRegex(ValueError, 'component'):
+            self.queue.submit(dict(PROMPT, audio=True))
+        for data in [None, {}, {'idle_seconds': True}, {'idle_seconds': 1.5}, {'idle_seconds': -1},
+                     {'idle_seconds': 86401}, {'release': 1}, {'release': True, 'command': 'bad'}]:
+            with self.subTest(data), self.assertRaises(ValueError):
+                self.queue.configure(data)
+        self.queue.configure({'idle_seconds': 0})
+        restored = console.VideoQueue(self.control, console.private_log, self.backend)
+        self.assertEqual(restored.config()['post']['idle_seconds'], 0)
+        self.queue._generate = Mock(return_value=WEBM)
+        self.assertEqual(self.finish(PROMPT)['format'], 'webm')
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux postprocessor')
+    def test_failed_post_preserves_original_and_retry_survives_source_deletion(self):
+        from launcher.diffusion import VideoMemoryError
+        self.queue._generate = Mock(return_value=WEBM)
+        self.queue.post.check = Mock()
+        self.queue.post.run = Mock(side_effect=VideoMemoryError('HIP OOM'))
+        first = self.finish(dict(PROMPT, audio=True, init_image=IMAGE))
+        self.assertEqual(first['error_code'], 'insufficient_vram')
+        self.assertIsNone(self.queue.content(first['id']))
+        with self.queue.content(first['id'], original=True) as stream:
+            self.assertEqual(stream.read(), WEBM)
+        for invalid in [{'prompt': 'other'}, {'source': '/tmp/test'}, {'audio': False}]:
+            with self.assertRaises(ValueError):
+                self.queue.submit(invalid, first['id'])
+
+        def process(path, options, progress, cancelled):
+            self.assertFalse(options['audio'])
+            self.assertEqual(path.read_bytes(), WEBM)
+            with self.assertRaisesRegex(ValueError, 'in use'):
+                self.queue.delete(first['id'])
+            path.with_suffix('.mp4').write_bytes(b'mp4')
+            return dict(fps=32, frames=66, samples=0)
+
+        self.backend.inspect.return_value = {'ready': False}
+        self.queue.post.run.side_effect = process
+        retry = self.finish({'interpolate': True}, first['id'])
+        self.assertEqual(retry['mode'], 'i2v')
+        self.queue._generate.assert_called_once()
+        restored = console.VideoQueue(self.control, console.private_log, self.backend)
+        restored.delete(first['id'])
+        with restored.content(retry['id']) as stream:
+            self.assertEqual(stream.read(), b'mp4')
+        with restored.content(retry['id'], original=True) as stream:
+            self.assertEqual(stream.read(), WEBM)
+        restored.delete(retry['id'])
+        self.assertFalse(list(restored.directory.glob('video_*')))
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux postprocessor')
+    def test_cache_deadline_changes_do_not_interrupt_active_work(self):
+        post = self.queue.post
+        worker = Mock()
+        worker.poll.return_value = None
+        post.process = worker
+        post.busy = True
+        post.configure({'idle_seconds': 1})
+        self.assertIsNone(post.timer)
+        with self.assertRaisesRegex(ValueError, 'running'):
+            post.configure({'release': True})
+        worker.close.assert_not_called()
+        post.busy = False
+        with patch('launcher.video_post.time.monotonic', return_value=100):
+            post.last_used = 98
+            post.configure({'idle_seconds': 60})
+            self.assertEqual(post.inspect()['remaining_seconds'], 58)
+            post.configure({'idle_seconds': 1})
+            self.assertEqual(post.inspect()['state'], 'stopped')
+        worker.close.assert_called_once()
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux postprocessor')
+    def test_automatic_reserve_only_applies_to_cached_automatic_placement(self):
+        post = self.queue.post
+        automatic, _ = normalize_request(PROMPT)
+        self.assertEqual(post.wan_options(automatic)['max_vram'], 0)
+        post.process = Mock()
+        post.channel = Mock()
+        post.channel.recv.return_value = json.dumps(dict(free=15 * 2**30)).encode()
+        self.assertEqual(post.wan_options(automatic)['max_vram'], -3)
+        self.assertEqual(automatic['max_vram'], 0)
+        self.assertEqual(post.wan_options(dict(automatic, offload='cpu'))['max_vram'], 0)
+        self.assertEqual(post.wan_options(dict(automatic, max_vram=12))['max_vram'], 12)
+        post.channel.recv.return_value = json.dumps(dict(free=14 * 2**30)).encode()
+        self.assertEqual(post.wan_options(automatic)['max_vram'], 0)
+        self.assertIsNone(post.process)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux postprocessor')
+    def test_wan_oom_retries_once_only_when_reclaiming_a_cache(self):
+        from launcher.diffusion import VideoMemoryError
+        self.queue.post.wan_options = Mock(side_effect=lambda options: dict(options, max_vram=-3))
+        self.queue.post.release_idle = Mock(return_value=True)
+        self.queue._generate = Mock(side_effect=[VideoMemoryError('oom'), WEBM])
+        result = self.finish(PROMPT)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(self.queue._generate.call_count, 2)
+        self.queue.post.release_idle.assert_called_once()
+        first, retry = self.queue._generate.call_args_list
+        self.assertEqual(first.args[0]['max_vram'], -3)
+        self.assertEqual(retry.args[0], result['options'])
+        self.assertEqual(result['options']['max_vram'], 0)
+        self.assertEqual(first.args[0]['seed'], retry.args[0]['seed'])
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux postprocessor')
+    def test_cache_reuse_budget_and_shutdown_with_real_supervisor(self):
+        post = self.queue.post
+        self.queue.directory.mkdir()
+        post.root.mkdir()
+        post.python = Path(sys.executable)
+        post.script = post.root / 'fake.py'
+        post.script.write_text('''import json, socket
+from pathlib import Path
+channel = socket.socket(fileno=0)
+while packet := channel.recv(131072):
+    data = json.loads(packet)
+    if data.get('memory'):
+        reply = dict(free=10 * 2**30)
+    else:
+        Path(data['source']).with_suffix('.mp4').write_bytes(b'fake')
+        reply = dict(result=dict(fps=32, frames=66, samples=0), audio_loaded=False, rife_loaded=True)
+    channel.sendall(json.dumps(reply).encode())
+''')
+        post.check = Mock()
+        self.queue._generate = Mock(return_value=WEBM)
+        first = self.finish(dict(PROMPT, interpolate=True))
+        self.assertFalse(first['post']['reused'])
+        worker = post.process
+        self.assertEqual(post.inspect()['loaded'], ['RIFE'])
+        second = self.finish(dict(PROMPT, max_vram=8, interpolate=True))
+        self.assertTrue(second['post']['reused'])
+        self.assertIs(post.process, worker)
+        self.finish(dict(PROMPT, max_vram=12))
+        self.assertIsNotNone(worker.poll())
+        self.assertEqual(post.inspect()['state'], 'stopped')
+        self.finish({'interpolate': True}, first['id'])
+        worker = post.process
+        post.configure({'idle_seconds': 0})
+        self.assertIsNotNone(worker.poll())
+        self.assertEqual(post.inspect()['state'], 'stopped')
 
     def test_exclusive_and_queued_cancellation(self):
         started = threading.Event()
@@ -168,11 +337,13 @@ class VideoQueueTests(unittest.TestCase):
         server.control = self.control
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
-        def request(method, path, token=True):
+        def request(method, path, token=True, byte_range=None):
             conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=5)
             headers = {'Content-Type': 'application/json'}
             if token:
                 headers['X-KVMem-Token'] = self.control.token
+            if byte_range:
+                headers['Range'] = byte_range
             try:
                 conn.request(method, path, json.dumps(PROMPT) if method == 'POST' else None, headers)
                 result = conn.getresponse()
@@ -180,6 +351,7 @@ class VideoQueueTests(unittest.TestCase):
             finally:
                 conn.close()
         self.assertEqual(request('POST', '/v1/videos', False)[0], 403)
+        self.assertEqual(request('POST', '/api/video/config', False)[0], 403)
         code, data = request('POST', '/v1/videos')
         self.assertEqual(code, 202)
         path = '/v1/videos/' + json.loads(data)['id']
@@ -187,6 +359,11 @@ class VideoQueueTests(unittest.TestCase):
         if thread:
             thread.join(2)
         self.assertEqual(request('GET', path + '/content'), (200, WEBM))
+        self.assertEqual(request('GET', path + '/original'), (200, WEBM))
+        self.assertEqual(request('GET', path + '/content', byte_range='bytes=1-3'), (206, WEBM[1:4]))
+        self.assertEqual(request('GET', path + '/original', byte_range='bytes=-2'), (206, WEBM[-2:]))
+        self.assertEqual(request('GET', path + '/content', byte_range='bytes=100-'), (416, b''))
+        self.assertEqual(request('POST', path + '/postprocess', False)[0], 403)
         self.assertEqual(request('GET', path + '/../content')[0], 404)
         self.assertEqual(request('POST', path + '/cancel', False)[0], 403)
         self.assertEqual(request('DELETE', path, False)[0], 403)

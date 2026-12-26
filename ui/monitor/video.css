@@ -40,6 +40,26 @@
 .s-video img { max-height: 145px; max-width: 100%; border-radius: 8px; }
 .s-video .v-fields { grid-template-columns: 1.55fr 1fr 1fr; gap: 12px; }
 .s-video .v-check { display: flex; align-items: center; margin-top: 8px; }
+.s-video #v-post { margin: 0; padding: 0; border: 0; min-width: 0; }
+.s-video #v-post legend { padding: 0; margin-bottom: 9px; font-weight: 500; }
+.s-video .v-options, .s-video #v-audio { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.s-video .v-options label {
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  cursor: pointer;
+  border: 1px solid var(--s-line);
+  border-radius: 10px;
+  padding: 10px;
+}
+.s-video .v-options label:has(:checked) { background: var(--s-info-tint); border-color: var(--s-info); }
+.s-video .v-options small { grid-column: 1 / -1; font-size: 12px; }
+.s-video #v-audio { grid-template-columns: 1fr 24%; margin-top: 12px; align-items: start; }
+.s-video #v-post-note { display: block; margin-top: 8px; }
+.s-video #v-cache { margin-top: 18px; border-top: 1px solid var(--s-line); padding-top: 14px; }
+.s-video .v-cache-controls { display: flex; align-items: end; gap: 8px; flex-wrap: wrap; margin: 12px 0 8px; }
+.s-video #v-idle { max-width: 165px; }
+.s-video #v-saved { color: var(--s-info); }
+.s-video [hidden] { display: none !important; }
 .s-video details .v-fields { margin: 12px 0 4px; }
 .s-video textarea, .s-video select, .s-video input:not([type=radio],[type=checkbox]) {
   width: 100%;
@@ -65,7 +85,7 @@
 }
 .s-video :is(button, a):hover { background: var(--s-soft); }
 .s-video button:disabled { opacity: .5; cursor: default; }
-#app .s-video :is([type=submit], a) { background: var(--s-action); color: white; font-weight: 600; border: 0; }
+#app .s-video :is([type=submit], #v-download) { background: var(--s-action); color: white; font-weight: 600; border: 0; }
 .s-video [type=submit] { min-height: 44px; font-size: 15px; }
 .s-video #v-duration { margin-inline-start: 10px; font-weight: 400; }
 .s-video .v-player { display: grid; place-items: center; aspect-ratio: 16/9; background: var(--s-bg); border-radius: 12px; overflow: hidden; }
@@ -89,4 +109,6 @@
 }
 @media (max-width: 435px) {
   .s-video .v-fields { grid-template-columns: 1fr 1fr; }
+  .s-video #v-audio { grid-template-columns: 1fr; }
+  .s-video #v-history small { max-width: 55%; }
 }

@@ -1,13 +1,13 @@
-# Wan2.2 本地音效与 2 倍插帧验证（Linux AMD HIP）
+# Wan2.2 本地音效与 2 倍插帧（Linux AMD HIP）
 
-[视频控制台](wan22-video.md) 导出无声 WebM 后，运行 `tools/wan22/postprocess.py` 生成独立的 H.264 / AAC MP4。每次传入一个 Wan 短片，原片保留。先让 Wan 进程退出，再从原片提取 MMAudio 条件，音频推理结束后切换到 RIFE 4.25 标准版。整个后处理在一个进程内串行使用同一张独显。
+[视频控制台](wan22-video.md#音效与插帧) 和 `tools/wan22/postprocess.py` 使用同一条推理路径。控制台按需启动独立进程，默认空闲 120 秒后回收。命令行工具可独立测量各阶段耗时。两者都从原片提取 MMAudio 条件，音频推理结束后切换到 RIFE 4.25 标准版，在同一张独显上串行执行。
 
 ## 独立环境
 
 以下命令在仓库根目录执行。示例使用 Python 3.12、RX 9070 XT 和 AMD 的 ROCm 10.0 wheel。其他设备需要匹配自己的 PyTorch 和 GPU 架构。`work` 指向本地依赖和权重目录。
 
 ```bash
-work="$HOME/.local/share/kvmem/wan22-post"
+work="${XDG_DATA_HOME:-$HOME/.local/share}/kvmem/wan22-post"
 mkdir -p "$work/rife425" "$work/models"
 python3.12 -m venv "$work/venv"
 source "$work/venv/bin/activate"
@@ -56,13 +56,25 @@ SUMS
 )
 ```
 
-## 运行和计时
+## 在控制台使用
+
+完成上述步骤后，在仓库根目录使用控制台的 Python 启动。后处理环境单独由控制台调用，运行时沿用 Wan 的 `ROCmN` 逻辑序号。下例中 `.venv` 为[控制台环境](wan22-video.md#从源码启动)。
+
+```bash
+deactivate
+export ROCR_VISIBLE_DEVICES=0
+KVMEM_PYTHON="$PWD/.venv/bin/python" scripts/linux/start-ui.sh --video-post-dir "$work"
+```
+
+打开「视频」页，选择「生成音效」或「2 倍插帧」。选择历史任务后可直接处理原片。操作和缓存管理详见[视频控制台说明](wan22-video.md#音效与插帧)。
+
+## 独立运行和计时
 
 ```bash
 export PYTHONPATH="$work:$work/MMAudio"
 export HF_HUB_OFFLINE=1
 export ROCR_VISIBLE_DEVICES=0
-python tools/wan22/postprocess.py input.webm output.mp4 --models "$work/models" \
+"$work/venv/bin/python" tools/wan22/postprocess.py input.webm output.mp4 --models "$work/models" \
   --prompt 'Small waves lapping against a sailboat, distant seagulls and a light breeze' \
   --steps 25 --seed 42
 ```
@@ -72,7 +84,31 @@ python tools/wan22/postprocess.py input.webm output.mp4 --models "$work/models" 
 - `--cycles 6` 连续处理六轮，保留最后一份输出。每轮重新提取特征、生成音频、插帧和编码，复用解码后的源视频、预处理输入和 CPU 权重。`--reference` 开启对照路径，音频阶段同时加载全部音频组件，正负条件分开推理，RIFE 使用参考 FP32 前向。两条路径共用权重准备、输入、编码和计时逻辑。
 - 每个阶段前后同步 GPU。输出 JSON 行中的 `seconds` 为耗时，`end` 为单调时钟秒数，`allocated`、`reserved` 分别为 PyTorch 当阶段分配与保留的峰值字节。可加 `--vram-file /sys/bus/pci/devices/0000:03:00.0/mem_info_vram_used` 每 20 ms 采样一次整卡显存，按实际 PCI 地址替换。`vram_final` 在 Python 退出前读取，仍包含 HIP 上下文。
 
-## RX 9070 XT 实测
+## RX 9070 XT 控制台实测
+
+Linux，RX 9070 XT 16,304 MiB，PyTorch 2.13.0 + ROCm 10.0。使用控制台的视频队列和独立后处理进程。下表中每个请求都重新读取原片、解码并导出 MP4。冷启动计入 Python 启动和权重加载，操作系统文件缓存和驱动缓存已预热。热运行复用同一进程。整卡显存由外部每约 20 ms 采样，短时峰值可能高于采样值。
+
+| 历史原片 | 后处理 | 进程 | 耗时 | 整卡峰值 |
+| --- | --- | --- | ---: | ---: |
+| 1280 × 704，121 帧，24 FPS | 音效与插帧 | 冷启动，两次 | 10.92、11.41 s | 2.77 GiB |
+| 同上 | 音效与插帧 | 热运行，两次 | 3.54、3.58 s | 2.91 GiB |
+| 832 × 480，33 帧，16 FPS | 音效 | 热运行 | 1.52 s | 2.87 GiB |
+| 同上 | 插帧 | 热运行 | 0.26 s | 0.91 GiB |
+| 同上 | 音效与插帧 | 热运行 | 1.52 s | 2.87 GiB |
+
+下表包含 Wan 推理、后处理和写入。两组 832 × 480 帆船任务使用相同的提示词、种子 42、33 帧、16 FPS、20 步、自动放置和热缓存。改变预留量后，逐帧解码两份 WebM 的 RGB 平均绝对差为 0。各配置只测一次，耗时差包含运行波动。
+
+| 任务 | 总耗时 | 其中后处理 | 整卡峰值 |
+| --- | ---: | ---: | ---: |
+| 帆船文生视频，预留 1 GiB 的对照 | 66.50 s | 1.74 s | 15.61 GiB |
+| 帆船文生视频，缓存期间自动预留 3 GiB | 66.27 s | 1.45 s | 13.16 GiB |
+| 小熊猫图生视频，同分辨率和步数，CPU 权重，8 GiB 显存预算，后处理冷启动 | 75.78 s | 8.72 s | 6.38 GiB |
+
+预留 3 GiB 的任务中，音频解码完成到 RIFE 就绪为 22 ms，包含音频解码器卸载和 RIFE 上卡。小熊猫成片为 66 帧、32 FPS，时长 2.0625 秒。121 帧原片导出 242 帧、48 FPS，时长 5.0417 秒。逐帧核对时间戳和音频波形，两段成片的音视频轨时长差分别约 6 和 11 微秒。
+
+两组模型都加载后，空闲整卡显存约 721 MiB，默认约 120 秒后回到 57 MiB。另验证了空闲 0 秒立即退出、5 秒计时被新任务重置、运行时取消和恢复、手动释放、180 秒配置跨重启保留，以及 Chrome 中的历史播放、原片复用和下载。缓存由控制台计时，验证默认释放期间没有网页轮询。
+
+## RX 9070 XT 独立工具实测
 
 Linux，RX 9070 XT（gfx1201，16,304 MiB），Ryzen 7 9700X，约 60 GiB 主机内存。PyTorch 2.13.0 + ROCm 10.0，使用一张独显。MMAudio Large 44K V2 采用 BF16、Euler 25 步、CFG 4.5、种子 42。RIFE 4.25 采用原分辨率、时间点 0.5。音画统一以 H.264 CRF 16、veryfast 和 44.1 kHz AAC 导出。
 

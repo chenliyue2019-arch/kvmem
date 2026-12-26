@@ -238,7 +238,8 @@ class WindowsJob:
 
 
 class Controller:
-    def __init__(self, backend_root, state_dir, port, prefer_bundled_worker=False, video_backend=None):
+    def __init__(self, backend_root, state_dir, port, prefer_bundled_worker=False, video_backend=None,
+                 video_post_dir=None):
         self.backend_root = Path(backend_root).resolve()
         self.state_dir = Path(state_dir).resolve()
         prepare_state_directory(self.state_dir)
@@ -305,7 +306,7 @@ class Controller:
         self.observed_pending = ''
         self.instance = secrets.token_hex(12)
         self.chat = ChatBridge(self)
-        self.video = VideoQueue(self, private_log, video_backend)
+        self.video = VideoQueue(self, private_log, video_backend, video_post_dir)
         self.redactions = set()
         self.exit_code = None
         self.memory_trial = None
@@ -2257,20 +2258,52 @@ class Handler(BaseHTTPRequestHandler):
     def control(self):
         return self.server.control
 
+    def body_headers(self, content_type, length):
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(length))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Content-Security-Policy', "frame-ancestors 'self'")
+        self.end_headers()
+
     def reply(self, code, body, content_type='application/json; charset=utf-8'):
         if not isinstance(body, bytes):
             body = json.dumps(body, ensure_ascii=False).encode('utf-8')
         try:
             self.send_response(code)
-            self.send_header('Content-Type', content_type)
-            self.send_header('Content-Length', str(len(body)))
-            self.send_header('Cache-Control', 'no-store')
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('Content-Security-Policy', "frame-ancestors 'self'")
-            self.end_headers()
+            self.body_headers(content_type, len(body))
             self.wfile.write(body)
         except ConnectionError:
             # Navigation/refresh can abort either headers or body on Windows.
+            self.close_connection = True
+
+    def send_video(self, stream):
+        # Single byte ranges let the player fetch the MP4 index and seek
+        # without buffering a full video in the console process.
+        size = os.fstat(stream.fileno()).st_size
+        code, start, end = 200, 0, size - 1
+        requested = re.fullmatch(r'bytes=([0-9]{0,20})-([0-9]{0,20})', self.headers.get('Range', ''))
+        if requested and any(requested.groups()):
+            first, last = requested.groups()
+            if first:
+                start = int(first)
+                if last:
+                    end = min(end, int(last))
+            else:
+                start = max(0, size - int(last))
+            code = 206 if start <= end else 416
+        length = max(0, end - start + 1)
+        try:
+            self.send_response(code)
+            self.send_header('Accept-Ranges', 'bytes')
+            if code == 206:
+                self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+            elif code == 416:
+                self.send_header('Content-Range', f'bytes */{size}')
+            self.body_headers('video/mp4' if stream.name.endswith('.mp4') else 'video/webm', length)
+            if length:
+                self.connection.sendfile(stream, offset=start, count=length)
+        except ConnectionError:
             self.close_connection = True
 
     def trusted(self, mutate=False):
@@ -2314,16 +2347,16 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         try:
             if path == '/api/video/config':
-                self.reply(200, self.control.video.backend.inspect())
+                self.reply(200, self.control.video.config())
             elif path == '/v1/videos':
                 self.reply(200, self.control.video.snapshot())
             elif match := JOB_PATH.fullmatch(path):
                 job_id, action = match.groups()
-                if action == 'content':
-                    stream = self.control.video.content(job_id)
+                if action in ('content', 'original'):
+                    stream = self.control.video.content(job_id, original=action == 'original')
                     if stream:
                         with stream:
-                            self.reply(200, stream.read(), 'video/webm')
+                            self.send_video(stream)
                         return
                 elif action is None:
                     self.video_response(self.control.video.snapshot(job_id))
@@ -2526,9 +2559,17 @@ class Handler(BaseHTTPRequestHandler):
                 limit = MAX_BODY
             if self.path == '/v1/videos':
                 limit = MAX_VIDEO_REQUEST
+            elif match and match[2] == 'postprocess':
+                limit = 128 * 1024
             if not 0 < size <= limit:
                 raise ValueError('Invalid request size')
             data = json.loads(self.rfile.read(size))
+            if self.path == '/api/video/config':
+                self.reply(200, self.control.video.configure(data))
+                return
+            if match and match[2] == 'postprocess':
+                self.reply(202, self.control.video.submit(data, source_id=match[1]))
+                return
             if self.path == '/v1/videos':
                 self.reply(202, self.control.video.submit(data))
                 return
@@ -2686,6 +2727,7 @@ def main():
     parser.add_argument('--video-model-dir', type=Path, help='Wan2.2 TI2V-5B model directory')
     parser.add_argument('--video-worker', type=Path, help='Path to the HIP sd-server executable')
     parser.add_argument('--video-device', default='ROCm0', help='GPU from sd-cli --list-devices')
+    parser.add_argument('--video-post-dir', type=Path, help='Trusted MMAudio/RIFE environment and models')
     default_state = ROOT / 'build/local-console' if os.name == 'nt' else Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'kvmem/console'
     parser.add_argument('--state-dir', type=Path, default=default_state)
     parser.add_argument('--profiles-root', type=Path, default=None if os.name == 'nt' else Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'kvmem/profiles', help='Generated versions; Linux defaults to XDG_CONFIG_HOME/kvmem/profiles')
@@ -2725,7 +2767,8 @@ def main():
                     os.environ.setdefault('HIP_PATH', str(flat_dir))
                     break
     video_backend = default_backend(args.backend_root, args.video_worker, args.video_model_dir, args.video_device)
-    control = Controller(args.backend_root, args.state_dir, args.port, args.prefer_bundled_worker, video_backend)
+    control = Controller(args.backend_root, args.state_dir, args.port, args.prefer_bundled_worker, video_backend,
+                         args.video_post_dir)
     if args.profiles_root:
         control.profiles_root = args.profiles_root.resolve()
     while True:

@@ -14,7 +14,7 @@ import time
 
 
 class OwnedProcess:
-    def __init__(self, script, log, env=None, *, args=(), cwd=None):
+    def __init__(self, script, log, env=None, *, args=(), cwd=None, stdin=subprocess.DEVNULL):
         read_fd, self.control_fd = os.pipe()
         status_read, status_write = os.pipe()
         self.supervisor = None
@@ -22,7 +22,7 @@ class OwnedProcess:
             self.supervisor = subprocess.Popen(
                 [sys.executable, str(Path(__file__).resolve()), '--supervise',
                  str(read_fd), str(status_write), str(script), *args],
-                stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env, cwd=cwd,
+                stdin=stdin, stdout=log, stderr=log, env=env, cwd=cwd,
                 close_fds=True, pass_fds=(read_fd, status_write), start_new_session=True)
         finally:
             os.close(read_fd)
@@ -92,8 +92,10 @@ def supervise(read_fd, status_fd, script, *args):
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, request_stop)
     try:
-        child = subprocess.Popen([script, *args], stdin=subprocess.DEVNULL,
-                                 close_fds=True, start_new_session=True)
+        # Forward only stdin (normally /dev/null). A private worker socket on
+        # fd 0 must close with the worker, even while the supervisor reaps it.
+        child = subprocess.Popen([script, *args], close_fds=True, start_new_session=True)
+        os.close(0)
         os.write(status_fd, json.dumps({'pid': child.pid, 'start_time': _start_time(child.pid)}).encode())
         os.close(status_fd)
         status_fd = None

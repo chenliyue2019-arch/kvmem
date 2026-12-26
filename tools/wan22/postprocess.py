@@ -14,9 +14,6 @@ from pathlib import Path
 import av
 import torch
 
-from audio import generate_audio, load_audio, video_inputs
-from interpolate import Interpolator, load_rife
-
 
 @contextmanager
 def track_vram(path):
@@ -75,8 +72,8 @@ def read_wan(path):
             if frames and frames[0].shape[:2] != (frame.height, frame.width):
                 raise ValueError('Frame dimensions changed')
             frames.append(frame.to_ndarray(format='rgb24'))
-    if not 0.64 <= len(frames) / fps <= 8:
-        raise ValueError('Use a clip of 0.64 to 8 seconds for MMAudio')
+    if not frames:
+        raise ValueError('The video has no decodable frames')
     return frames, fps
 
 
@@ -85,14 +82,15 @@ def encode(path, frames, fps, waveform, rate, shape):
         video = output.add_stream('libx264', rate=fps, options={'preset': 'veryfast', 'crf': '16'})
         video.codec_context.height, video.codec_context.width = shape[:2]
         video.codec_context.pix_fmt = 'yuv420p'
-        audio = output.add_stream('aac', rate=rate)
-        audio.codec_context.layout = 'mono'
-        audio.codec_context.bit_rate = 160000
-        samples = av.AudioFrame.from_ndarray(waveform[None], format='fltp', layout='mono')
-        samples.sample_rate = rate
-        samples.pts = 0
-        output.mux(audio.encode(samples))
-        output.mux(audio.encode())
+        if waveform is not None:
+            audio = output.add_stream('aac', rate=rate)
+            audio.codec_context.layout = 'mono'
+            audio.codec_context.bit_rate = 160000
+            samples = av.AudioFrame.from_ndarray(waveform[None], format='fltp', layout='mono')
+            samples.sample_rate = rate
+            samples.pts = 0
+            output.mux(audio.encode(samples))
+            output.mux(audio.encode())
 
         def write(index, rgb):
             frame = av.VideoFrame.from_ndarray(rgb, format='rgb24')
@@ -112,34 +110,80 @@ def encode(path, frames, fps, waveform, rate, shape):
         output.mux(video.encode())
 
 
-@torch.inference_mode()
-def run(args, output):
+def initialize(device=0):
     if not torch.version.hip or not torch.cuda.is_available():
         raise RuntimeError('A ROCm build of PyTorch and a visible AMD GPU are required')
+    torch.cuda.set_device(device)
     print(torch.cuda.get_device_name(), torch.__version__, flush=True)
     torch.set_num_threads(min(torch.get_num_threads(), 6))
-    with measure('decode'):
-        frames, fps = read_wan(args.source)
-        inputs = video_inputs(frames, fps)
-    with measure('audio.prepare'):
-        models = load_audio(args.models)
-    with measure('rife.prepare'):
-        rife = load_rife(args.models, args.reference)
+
+
+class Pipeline:
+    """Only CPU weights survive a request. All clip-specific data stays local."""
+    def __init__(self, root, reference=False):
+        self.root = root
+        self.reference = reference
+        self.audio = self.rife = None
+
+    def prepare(self, source, audio, interpolate):
+        with measure('decode'):
+            frames, fps = read_wan(source)
+            inputs = None
+            if audio:
+                if not 0.64 <= len(frames) / fps <= 8:
+                    raise ValueError('Use a clip of 0.64 to 8 seconds for MMAudio')
+                from audio import video_inputs
+                inputs = video_inputs(frames, fps)
+        if audio and self.audio is None:
+            with measure('audio.prepare'):
+                from audio import load_audio
+                self.audio = load_audio(self.root)
+        if interpolate and self.rife is None:
+            with measure('rife.prepare'):
+                from interpolate import load_rife
+                self.rife = load_rife(self.root, self.reference)
+        return frames, fps, inputs
+
+    def render(self, clip, output, prompt, seed, steps, interpolate, progress):
+        frames, fps, inputs = clip
+        waveform = rate = None
+        if inputs is not None:
+            from audio import generate_audio
+            progress('audio')
+            waveform = generate_audio(self.audio, inputs, prompt, seed, steps, measure, self.reference)
+            rate = inputs[0].sampling_rate
+        shape = frames[0].shape
+        if interpolate:
+            from interpolate import Interpolator
+            progress('interpolate')
+            with measure('rife.load'):
+                interpolator = Interpolator(self.rife, shape)
+            try:
+                with measure('rife.encode'):
+                    encode(output, interpolator.frames(frames), fps * 2, waveform, rate, shape)
+            finally:
+                with measure('rife.release'):
+                    del interpolator
+                    self.rife.cpu()
+                    torch.cuda.empty_cache()
+        else:
+            progress('mux')
+            encode(output, frames, fps, waveform, rate, shape)
+            torch.cuda.empty_cache()
+        factor = 2 if interpolate else 1
+        return dict(fps=fps * factor, frames=len(frames) * factor,
+                    samples=len(waveform) if waveform is not None else 0)
+
+
+@torch.inference_mode()
+def run(args, output):
+    initialize()
+    pipeline = Pipeline(args.models, args.reference)
+    clip = pipeline.prepare(args.source, True, True)
     for index in range(args.cycles):
         start = time.perf_counter()
-        waveform = generate_audio(models, inputs, args.prompt, args.seed, args.steps,
-                                  measure, args.reference)
-        with measure('rife.load'):
-            interpolator = Interpolator(rife, frames[0].shape)
-        with measure('rife.encode'):
-            encode(output, interpolator.frames(frames), fps * 2, waveform,
-                   inputs[0].sampling_rate, frames[0].shape)
-        with measure('rife.release'):
-            del interpolator
-            rife.cpu()
-            torch.cuda.empty_cache()
-        print(json.dumps(dict(cycle=index + 1, seconds=time.perf_counter() - start,
-                              fps=fps * 2, frames=len(frames) * 2, samples=len(waveform))), flush=True)
+        result = pipeline.render(clip, output, args.prompt, args.seed, args.steps, True, lambda _: None)
+        print(json.dumps(dict(cycle=index + 1, seconds=time.perf_counter() - start, **result)), flush=True)
 
 
 def main():

@@ -38,7 +38,9 @@ def package(source, output, chat, wheel, expected, backend='ninfer'):
              'scripts/console_hardware.py', 'scripts/console_memory.py', 'scripts/console_video.py', 'scripts/model_health.py', 'scripts/requirements-console.txt',
              'scripts/launcher-capabilities.json', 'scripts/speculative-capabilities.json',
              'scripts/check-recall-worker.py',
-             'docs/linux-launcher.md']
+             'docs/linux-launcher.md', 'docs/wan22-video.md', 'docs/wan22-postprocess.md',
+             'tools/wan22/worker.py', 'tools/wan22/postprocess.py', 'tools/wan22/audio.py',
+             'tools/wan22/interpolate.py', 'tools/wan22/requirements.txt']
     if backend in ('radiance','all'):
         files.extend(('backends/radiance/tools/inspect_rad.py',
                       'backends/radiance/tools/draft_control.py'))
@@ -76,7 +78,7 @@ def package(source, output, chat, wheel, expected, backend='ninfer'):
             'Headless: bash scripts/linux/start-ui.sh --no-browser\n'
             'Check: bash scripts/linux/start-ui.sh --check\n'
             'Guide: docs/linux-launcher.md\n', encoding='utf-8', newline='\n')
-        controller_files = {name: digest(staging / name) for name in files if name.startswith(('scripts/', 'ui/monitor/', 'backends/radiance/tools/'))}
+        controller_files = {name: digest(staging / name) for name in files if name.startswith(('scripts/', 'ui/monitor/', 'backends/radiance/tools/', 'tools/wan22/'))}
         info = dict(schema_version=1, package_kind='console-only-preview', platform='linux-x86_64',
                     launch_contract_version=3, supported_backends=['ninfer','llamacpp','radiance'] if backend=='all' else [backend], python_minimum='3.10',
                     psutil_version='7.2.2', psutil_wheel=wheel.name, psutil_sha256=expected,

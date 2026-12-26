@@ -14,6 +14,7 @@ import tempfile
 import time
 
 MODEL = 'wan2.2-ti2v-5b'
+POST_DEFAULTS = dict(audio=False, audio_prompt='', audio_steps=25, interpolate=False)
 # File names from QuantStack, city96 and Comfy-Org. Both ComfyUI and flat
 # layouts are accepted. Only the console operator chooses the model root.
 COMPONENTS = {
@@ -21,6 +22,10 @@ COMPONENTS = {
     'text_encoders': ('umt5-xxl-encoder-Q8_0.gguf', 6043068256, b't5encoder'),
     'vae': ('wan2.2_vae.safetensors', 1409400960, None),
 }
+
+
+class VideoMemoryError(RuntimeError):
+    """The selected GPU could not satisfy a video allocation."""
 
 
 def inspect_models(root):
@@ -55,19 +60,19 @@ def normalize_request(data):
     defaults = dict(model=MODEL, prompt='', negative_prompt='', width=832, height=480,
                     num_frames=33, fps=16, steps=20, cfg_scale=6, seed=-1, sampler='euler',
                     flow_shift=3, vae_tiling=True, max_vram=0, max_ram=0, offload='auto',
-                    exclusive=False, init_image=None)
+                    exclusive=False, init_image=None, **POST_DEFAULTS)
     unknown = data.keys() - defaults.keys()
     if unknown:
         raise ValueError('Unknown video option: ' + ', '.join(sorted(unknown)))
     options = {**defaults, **data}
-    for field in ('prompt', 'negative_prompt'):
+    for field in ('prompt', 'negative_prompt', 'audio_prompt'):
         if (not isinstance(options[field], str) or len(options[field]) > 8192 or
                 re.search(r'[\0\ud800-\udfff]', options[field])):
             raise ValueError('Invalid ' + field)
     if not options['prompt'].strip():
         raise ValueError('A text prompt is required')
     ranges = {'width': (128, 1280), 'height': (128, 1280), 'num_frames': (5, 121),
-              'fps': (1, 60), 'steps': (1, 100), 'seed': (-1, 2**32 - 1),
+              'fps': (1, 60), 'steps': (1, 100), 'audio_steps': (1, 100), 'seed': (-1, 2**32 - 1),
               'cfg_scale': (1, 30), 'flow_shift': (0.1, 30),
               'max_vram': (0, 1024), 'max_ram': (0, 16384)}
     for field, (lower, upper) in ranges.items():
@@ -83,8 +88,11 @@ def normalize_request(data):
         raise ValueError('Unsupported sampler')
     if options['offload'] not in ('auto', 'cpu', 'disk'):
         raise ValueError('Unsupported weight placement')
-    if not all(isinstance(options[key], bool) for key in ('vae_tiling', 'exclusive')):
-        raise ValueError('Expected boolean vae_tiling and exclusive')
+    for key in ('vae_tiling', 'exclusive', 'audio', 'interpolate'):
+        if type(options[key]) is not bool:
+            raise ValueError('Expected boolean ' + key)
+    if options['audio'] and not 0.64 <= options['num_frames'] / options['fps'] <= 8:
+        raise ValueError('MMAudio requires a duration of 0.64 to 8 seconds')
     if options['seed'] == -1:
         options['seed'] = secrets.randbits(32)
     image = options.pop('init_image')

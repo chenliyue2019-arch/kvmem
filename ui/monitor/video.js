@@ -8,6 +8,8 @@
   const reference = find('img');
   const player = find('video');
   const submit = find('[type=submit]');
+  const idle = find('#v-idle');
+  const reprocess = find('#v-reprocess');
   const tr = (zh, en) => window.monitorI18n.language === 'en' ? en : zh;
   const stages = {
     queued: ['排队中', 'Queued'], loading: ['加载模型', 'Loading model'],
@@ -16,11 +18,13 @@
     vae_encode: ['编码起始帧', 'Encoding first frame'], vae_decode: ['解码视频帧', 'Decoding frames'],
     tiling: ['VAE 分块处理', 'Processing VAE tiles'],
     encoding: ['编码 WebM', 'Encoding WebM'], generating: ['生成中', 'Generating'],
+    post_loading: ['准备后处理', 'Preparing postprocessing'], audio: ['生成音效', 'Generating audio'],
+    interpolate: ['插帧与编码', 'Interpolating and encoding'], mux: ['合成音画', 'Muxing audio and video'],
     completed: ['已完成', 'Completed'], failed: ['生成失败', 'Failed'],
     cancelling: ['正在取消', 'Cancelling'], cancelled: ['已取消', 'Cancelled'],
   };
   let config, selected, timer, historyKey, polling = false, sending = false;
-  let jobs = [];
+  let jobs = [], editingIdle = false, saving = false;
 
   async function api(path, method = 'GET', body) {
     const headers = {};
@@ -45,10 +49,24 @@
     document.querySelector('[data-page=video]').hidden = false;
     if (!config || data.ready !== config.ready) find('#v-setup').open = !data.ready;
     config = data;
-    submit.disabled = sending || !data.ready;
+    const post = data.post;
+    find('#v-cache').hidden = find('#v-post').hidden = !post;
+    find('#v-post').disabled = !post;
+    if (post) {
+      if (!editingIdle && document.activeElement !== idle) idle.value = post.idle_seconds;
+      find('#v-release').disabled = saving || post.state !== 'idle';
+      find('#v-cache-status').textContent = post.state === 'idle'
+        ? `${post.loaded.join(' + ')} · ${tr(`${post.remaining_seconds} 秒后释放`, `Release in ${post.remaining_seconds}s`)}`
+        : post.state === 'busy' ? tr('运行中', 'Running') : tr('已释放', 'Released');
+    }
+    updateForm();
     const state = data.ready ? tr('已就绪', 'Ready') : tr('请检查模型和后端', 'Check models and worker');
     find('#v-model').textContent = `${state} · ${data.device} · Q6_K + UMT5-XXL Q8_0 + Wan2.2 VAE`;
     const files = [{ path: data.worker, error: data.installed ? null : 'missing' }, ...Object.values(data.components)];
+    if (post) {
+      const missing = new Set(Object.values(post.missing).flat());
+      for (const path of missing) files.push({ path, error: tr('可选组件缺失或无效', 'Missing or invalid optional file') });
+    }
     find('#v-files').replaceChildren(...files.map(file => {
       const line = document.createElement('div');
       line.textContent = `${file.error || '✓'}  ${file.path}`;
@@ -56,6 +74,29 @@
       return line;
     }));
   }
+
+  idle.oninput = () => {
+    editingIdle = true;
+    find('#v-saved').textContent = '';
+  };
+  async function changeCache(release) {
+    if (saving || (!release && !idle.reportValidity())) return;
+    saving = idle.disabled = find('#v-save').disabled = find('#v-release').disabled = true;
+    alertUser();
+    try {
+      const body = release ? { release: true } : { idle_seconds: idle.valueAsNumber };
+      const state = await api('/api/video/config', 'POST', body);
+      if (!release) editingIdle = false;
+      setup(state);
+      find('#v-saved').textContent = release ? '' : tr('已保存', 'Saved');
+    } catch (error) { alertUser(error.message); }
+    finally {
+      saving = idle.disabled = find('#v-save').disabled = false;
+      find('#v-release').disabled = config.post.state !== 'idle';
+    }
+  }
+  find('#v-save').onclick = () => changeCache(false);
+  find('#v-release').onclick = () => changeCache(true);
 
   function showHardware(hardware) {
     const gpu = hardware.gpus?.find(row => 'ROCm' + row.hip_ordinal === config.device);
@@ -92,7 +133,9 @@
         const prompt = document.createElement('span');
         prompt.textContent = row.options.prompt;
         const status = document.createElement('small');
-        status.textContent = `${row.mode.toUpperCase()} · ${stage(row)}`;
+        const mode = row.source_id ? tr('后处理', 'Effects') : row.mode.toUpperCase();
+        status.textContent = [mode, row.post?.samples && tr('音效', 'Audio'),
+          row.post && row.options.interpolate && '2×', stage(row)].filter(Boolean).join(' · ');
         button.append(prompt, status);
         return button;
       }));
@@ -112,8 +155,17 @@
       player.dataset.id = selected;
       player.src = `/v1/videos/${selected}/content`;
       find('#v-download').href = player.src;
-      find('#v-download').download = selected + '.webm';
+      find('#v-download').download = selected + '.' + (job.format || 'webm');
     }
+    const format = (job?.format || 'webm') === 'mp4' ? 'MP4' : 'WebM';
+    find('#v-download').textContent = `${tr('下载', 'Download')} ${format}`;
+    const original = find('#v-original');
+    original.hidden = !job?.original_bytes;
+    if (!original.hidden) {
+      original.href = `/v1/videos/${selected}/original`;
+      original.download = selected + '.webm';
+    }
+    reprocess.hidden = !config?.post || !(ready || job?.original_bytes);
     find('#v-stage').textContent = job ? stage(job) : tr('视频预览', 'Video preview');
     find('#v-error').textContent = job?.error_code === 'insufficient_vram'
       ? tr('显存不足。请释放显存，或降低分辨率和帧数后重试。', job.error)
@@ -131,8 +183,10 @@
     find('#v-delete').hidden = active;
     const params = job?.options;
     find('#v-meta').textContent = job ? [new Date(job.created * 1000).toLocaleString(),
-      `${params.width} × ${params.height}`, `${params.num_frames} ${tr('帧', 'frames')}`, `${params.fps} FPS`,
-      `Seed ${params.seed}`, ready && `${(job.finished - job.started).toFixed(1)} s`].filter(Boolean).join(' · ') : '';
+      `${params.width} × ${params.height}`, `${job.post?.frames || params.num_frames} ${tr('帧', 'frames')}`,
+      `${job.post?.fps || params.fps} FPS`, job.post?.samples && 'AAC 44.1 kHz', `Seed ${params.seed}`,
+      ready && `${tr('总耗时', 'Total')} ${(job.finished - job.started).toFixed(1)} s`,
+      job.post && `${tr('后处理', 'Effects')} ${job.post.seconds.toFixed(2)} s`].filter(Boolean).join(' · ') : '';
   }
 
   async function refresh() {
@@ -159,8 +213,29 @@
     find('#v-reference').hidden = !imageMode;
     upload.required = imageMode;
     upload.disabled = !imageMode;
-    const seconds = fields.num_frames.valueAsNumber / fields.fps.valueAsNumber;
-    find('#v-duration').textContent = Number.isFinite(seconds) ? `${seconds.toFixed(2)} s` : '';
+    const audio = fields.audio.checked;
+    const interpolate = fields.interpolate.checked;
+    find('#v-audio').hidden = fields.audio_steps.disabled = fields.audio_prompt.disabled = !audio;
+    const fps = fields.fps.valueAsNumber;
+    const seconds = fields.num_frames.valueAsNumber / fps;
+    const warning = effectWarning(seconds);
+    find('#v-post-note').textContent = warning;
+    find('#v-post-note').hidden = !warning;
+    submit.disabled = sending || !config?.ready || !!warning;
+    reprocess.disabled = sending;
+    const output = [Number.isFinite(seconds) && `${seconds.toFixed(2)} s`,
+      interpolate && Number.isFinite(fps) && `${fps * 2} FPS`, (audio || interpolate) && 'MP4'];
+    find('#v-duration').textContent = output.filter(Boolean).join(' · ');
+  }
+  function effectWarning(seconds) {
+    const missing = config?.post?.missing;
+    if ((fields.audio.checked && missing?.audio.length) || (fields.interpolate.checked && missing?.interpolate.length)) {
+      return tr('请展开顶部模型状态，检查缺失的后处理组件。', 'Expand model status above to check the missing files.');
+    }
+    if (fields.audio.checked && (seconds < 0.64 || seconds > 8)) {
+      return tr('音效支持 0.64 至 8 秒的原片。', 'Audio requires a 0.64 to 8 second original.');
+    }
+    return '';
   }
   form.oninput = updateForm;
   upload.onchange = () => {
@@ -178,28 +253,47 @@
       reader.readAsDataURL(file);
     });
   }
-  form.onsubmit = async event => {
-    event.preventDefault();
+  async function generate(source) {
     if (sending) return;
-    sending = submit.disabled = true;
+    sending = submit.disabled = reprocess.disabled = true;
     alertUser();
     try {
-      const [width, height] = fields.size.value.split(' × ').map(Number);
-      const options = { width, height };
+      const options = {};
       for (const input of fields) {
-        if (!input.name || ['mode', 'size'].includes(input.name)) continue;
+        if (!input.name || input.matches(':disabled') || ['mode', 'size'].includes(input.name)) continue;
+        if (source && !['audio', 'audio_prompt', 'audio_steps', 'interpolate', 'exclusive'].includes(input.name)) continue;
         if (input.type === 'checkbox') options[input.name] = input.checked;
         else if (input.type === 'number') options[input.name] = input.valueAsNumber;
         else options[input.name] = input.value;
       }
-      if (!upload.disabled) options.init_image = await readImage(upload.files[0]);
-      const record = await api('/v1/videos', 'POST', options);
+      if (source) {
+        if (!options.audio && !options.interpolate) {
+          fields.audio.focus();
+          throw new Error(tr('请先选择音效或插帧。', 'Choose audio or interpolation first.'));
+        }
+        if (!fields.audio_steps.reportValidity()) return;
+        const warning = effectWarning(source.options.num_frames / source.options.fps);
+        if (warning) throw new Error(warning);
+      } else {
+        [options.width, options.height] = fields.size.value.split(' × ').map(Number);
+        if (!upload.disabled) options.init_image = await readImage(upload.files[0]);
+      }
+      const path = source ? `/v1/videos/${source.id}/postprocess` : '/v1/videos';
+      const record = await api(path, 'POST', options);
       selected = record.id;
       jobs.unshift(record);
       render();
       await refresh();
     } catch (error) { alertUser(error.message); }
-    finally { sending = false; submit.disabled = !config?.ready; }
+    finally { sending = false; updateForm(); }
+  }
+  form.onsubmit = event => {
+    event.preventDefault();
+    generate();
+  };
+  reprocess.onclick = () => {
+    const source = jobs.find(row => row.id === selected);
+    if (source) generate(source);
   };
 
   async function changeJob(remove) {
@@ -214,6 +308,7 @@
   find('#v-cancel').onclick = () => changeJob(false);
   find('#v-reuse').onclick = () => {
     const job = jobs.find(row => row.id === selected);
+    form.reset();
     const size = `${job.options.width} × ${job.options.height}`;
     if (![...fields.size.options].some(option => option.value === size)) fields.size.add(new Option(size));
     fields.size.value = size;
@@ -229,7 +324,11 @@
     updateForm();
     fields.prompt.focus();
   };
-  window.addEventListener('kvmem-language-change', () => { if (config) setup(config); render(); });
+  window.addEventListener('kvmem-language-change', () => {
+    find('#v-saved').textContent = '';
+    if (config) setup(config);
+    render();
+  });
   window.addEventListener('kvmem-page-change', () => {
     if (page.hidden) player.pause();
     refresh();
