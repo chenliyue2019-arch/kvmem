@@ -1,8 +1,10 @@
 """Model-free checks for Wan requests, worker isolation and the console video queue."""
 import base64
+from contextlib import contextmanager
 import http.client
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -14,7 +16,7 @@ spec = importlib.util.spec_from_file_location('video_console', Path(__file__).re
 console = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(console)
 from launcher.diffusion import (COMPONENTS, VideoBackend, VideoMemoryError, Worker, inspect_models,
-                                normalize_request, output_size, segment_frames, video_payload)
+                                normalize_request, output_size, segment_frames, video_payload, wan_budget, worker_environment)
 
 PROMPT = {'prompt': 'a sailboat on the sea'}
 WEBM = b'\x1aE\xdf\xa3webm'
@@ -22,6 +24,21 @@ IMAGE = 'data:image/png;base64,' + base64.b64encode(b'\x89PNG\r\n\x1a\n').decode
 
 
 class VideoRequestTests(unittest.TestCase):
+    def test_local_plan_overrides_never_mutate_parent(self):
+        options = normalize_request(PROMPT)[0]
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(wan_budget(options, 16, 15), 8)
+            self.assertEqual(wan_budget(dict(options, width=1280, height=704, num_frames=121), 16, 15), 10)
+            self.assertEqual(wan_budget(options, 16, 9), 0)
+            self.assertEqual(worker_environment(options)['KVMEM_WAN_KV'], '1')
+            self.assertEqual(worker_environment(dict(options, max_vram=6))['KVMEM_WAN_KV'], '0')
+            self.assertEqual(worker_environment(dict(options, steps=1))['KVMEM_WAN_KV'], '0')
+        with patch.dict(os.environ, {'KVMEM_WAN_PLAN': '0'}, clear=True):
+            child = worker_environment(options)
+            self.assertEqual(wan_budget(options, 16, 15), 11)
+            self.assertEqual((child['KVMEM_WAN_KV'], child['KVMEM_WAN_ROLLING']), ('0', '0'))
+            self.assertNotIn('KVMEM_WAN_KV', os.environ)
+
     def test_long_clip_and_output_limits(self):
         for frames in range(5, 242, 4):
             options, _ = normalize_request(dict(PROMPT, num_frames=frames))
@@ -194,6 +211,52 @@ class VideoQueueTests(unittest.TestCase):
         self.assertIn('Pillow', job['error'])
         self.queue._generate.assert_not_called()
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux postprocessor')
+    def test_continuation_worker_lifetime_and_admission(self):
+        queue = self.queue
+        queue.post.inspect = Mock(return_value={'segments': True})
+        queue._wait_for_memory = Mock()
+        events = []
+        worker = Mock()
+        worker.generate.return_value = WEBM
+
+        @contextmanager
+        def launch(*args):
+            events.append('start')
+            try:
+                yield worker
+            finally:
+                events.append('stop')
+
+        def bridge(action, folder, count, options):
+            events.append(action)
+            if action == 'tail':
+                (folder / 'tail.png').write_bytes(b'png')
+            if action == 'join':
+                (folder / 'joined.webm').write_bytes(WEBM)
+
+        queue._bridge = bridge
+        data = dict(PROMPT, num_frames=161, seed=7)
+        with patch('console_video.launch', launch), patch.dict(os.environ, KVMEM_WAN_REUSE='1'):
+            self.assertEqual(self.finish(data)['status'], 'completed')
+            self.assertEqual(events, ['check', 'start', 'tail', 'stop', 'join'])
+            self.assertEqual(queue._wait_for_memory.call_count, 1)
+            self.assertEqual([c.args[0]['seed'] for c in worker.generate.call_args_list], [7, 8])
+            events.clear()
+            queue._bridge = Mock(side_effect=[None, RuntimeError('bridge failed')])
+            self.assertEqual(self.finish(data)['status'], 'failed')
+            self.assertEqual(events, ['start', 'stop'])
+            self.assertIsNone(queue._continuation)
+            self.assertIsNone(queue.segment)
+            events.clear()
+            queue._bridge = bridge
+            worker.generate.side_effect = [WEBM, VideoMemoryError('out of memory'), WEBM]
+            queue.gpu_snapshot = lambda: [{'vendor': 'amd', 'total': 16 * 2**30, 'free': 15 * 2**30}]
+            queue._available = Mock(return_value=(16 * 2**30, 15 * 2**30))
+            self.assertEqual(self.finish(data)['status'], 'completed')
+            self.assertEqual(events, ['check', 'start', 'tail', 'stop', 'start', 'stop', 'join'])
+            self.assertIsNone(queue._continuation)
+
     def test_wait_for_memory_is_cancellable_and_preserves_manual_budget(self):
         queue = self.queue
         queue._generate = Mock(return_value=WEBM)
@@ -211,7 +274,7 @@ class VideoQueueTests(unittest.TestCase):
         self.assertEqual(queue._generate.call_args.args[0]['max_vram'], 7)
         queue._available.return_value = (16 * 2**30, 15 * 2**30)
         self.assertEqual(self.finish(PROMPT)['options']['max_vram'], 0)
-        self.assertEqual(queue._generate.call_args.args[0]['max_vram'], 11)
+        self.assertEqual(queue._generate.call_args.args[0]['max_vram'], 8)
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux postprocessor')
     def test_recover_oom_then_cancel_post_keeps_original(self):
@@ -416,6 +479,21 @@ while packet := channel.recv(131072):
         self.assertEqual(record['status'], 'failed')
         self.assertEqual(record['error_code'], 'insufficient_vram')
         self.assertNotIn('private log line', str(record))
+
+    def test_only_terminal_capacity_precheck_retries_worker(self):
+        message = b'device memory precheck on ROCm0: need 1536 MB device'
+        with patch('console_video.launch') as launch:
+            worker = launch.return_value.__enter__.return_value
+            def failed(*_):
+                with (self.queue.directory / 'video.log').open('ab') as log:
+                    log.write(message)
+                raise RuntimeError('sampling failed')
+            worker.generate.side_effect = failed
+            self.assertEqual(self.finish(dict(PROMPT, vram_wait=0))['error_code'], 'insufficient_vram')
+            message += b'\nwan-plan capacity retry: drop_kv=1\n'
+            result = self.finish(dict(PROMPT, vram_wait=0))
+            self.assertEqual(result['status'], 'failed')
+            self.assertNotEqual(result.get('error_code'), 'insufficient_vram')
 
     def test_failure_does_not_block_following_job_or_persist_image(self):
         self.queue._generate = Mock(side_effect=[RuntimeError('worker failed'), WEBM])

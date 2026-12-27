@@ -1,0 +1,583 @@
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+index 0990923..355d073 100644
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -1,6 +1,7 @@
+ #include "core/execution_engine.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <deque>
+ #include <exception>
+ #include <unordered_set>
+@@ -628,6 +629,11 @@ namespace sd {
+         segment_progress.weights_ready(ready);
+ 
+         std::map<ggml_backend_t, size_t> peak_compute_bytes;
++        // Measure CPU-side waits/submission without introducing a device fence.
++        const auto* trace = task_.description == "Wan2.2-TI2V-5B" ? std::getenv("KVMEM_WAN_PROFILE") : nullptr;
++        const bool profile = trace && std::string(trace) == "1";
++        int64_t prepare_us = 0, dispatch_us = 0;
++        size_t pending_peak = 0, prefetch_count = 0, scratch_peak = 0;
+         auto track_compute_buffer = [&](ggml_backend_t backend) {
+             if (backend != nullptr) {
+                 auto& peak = peak_compute_bytes[backend];
+@@ -842,7 +848,13 @@ namespace sd {
+                 }
+                 return weights.ensure_segment_capacity(index, requests, &device_memory_error_);
+             };
++            const auto prepare_start = profile ? ggml_time_us() : 0;
+             const auto prepared = weights.segment_start(index, ensure_capacity, session_.prefetch_enabled_ && !is_multi_device());
++            if (profile) {
++                prepare_us += ggml_time_us() - prepare_start;
++                pending_peak = std::max(pending_peak, new_cache_bytes);
++                scratch_peak = std::max(scratch_peak, primary.scratch_bytes);
++            }
+             if (prepared != AllocStatus::Success) {
+                 record_failure(prepared);
+                 return fail_segment("weight preparation");
+@@ -920,6 +932,7 @@ namespace sd {
+             const bool defer_prefetch = prefetch && defer_sync && !weights.params(index + 1).empty() &&
+                                         manager && manager->residency().weights_ready(weights.params(index + 1));
+             auto enqueue              = [&]() {
++                if (profile) ++prefetch_count;
+                 weights.enqueue_ahead(index, memory_requests(measurement.buffers, new_cache_bytes).front());
+             };
+             if (prefetch && !defer_prefetch)
+@@ -933,9 +946,11 @@ namespace sd {
+             }
+             LOG_DEBUG("%s executing segment %zu/%zu: %s", task_.description.c_str(),
+                       index + 1, plan.segments.size(), segment.group_name.c_str());
++            const auto dispatch_start = profile ? ggml_time_us() : 0;
+             if (!execute_segment(segment_graph, n_threads, weights, defer_sync)) {
+                 return fail_segment("execution");
+             }
++            if (profile) dispatch_us += ggml_time_us() - dispatch_start;
+             if (defer_prefetch)
+                 enqueue();
+             if (defer_sync)
+@@ -971,6 +986,12 @@ namespace sd {
+                 release_cuts(session_.cut_cache_.prune(segment.future_cut_names));
+             }
+         }
++        if (profile) {
++            const auto device = ggml_backend_get_device(session_.backend_);
++            LOG_INFO("wan-graph nodes=%d segments=%zu prefetch_calls=%zu prepare=%.2fms dispatch=%.2fms scratch=%.1fMiB pending=%.1fMiB cache=%.1fMiB",
++                     ggml_graph_n_nodes(graph), plan.segments.size(), prefetch_count, prepare_us / 1000., dispatch_us / 1000.,
++                     scratch_peak / 1048576., pending_peak / 1048576., session_.cache_.resident_bytes(device) / 1048576.);
++        }
+         if (segments_changed || peak_compute_bytes != session_.logged_compute_bytes_) {
+             for (const auto& entry : peak_compute_bytes) {
+                 LOG_VERBOSE("%s compute buffer size: %.2f MB(%s) on %s (peak across %zu segment%s)",
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+index 6fbdb28..9f91947 100644
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -262,6 +262,13 @@ void GGMLRunner::cache(const std::string name, ggml_tensor* tensor, ggml_cgraph*
+     }
+ }
+ 
++size_t GGMLRunner::compute_budget() const {
++    const auto manager = residency_manager.lock();
++    const size_t context = manager ? manager->context_vram_limit(runtime_backend) : 0;
++    const size_t runner = execution_session_.max_backend_bytes();
++    return context && runner ? std::min(context, runner) : std::max(context, runner);
++}
++
+ std::optional<sd::Tensor<float>> GGMLRunner::compute_with_token_tiles(
+     const std::function<ggml_cgraph*(int64_t)>& build_graph,
+     const std::function<bool(int64_t)>& supports_tile,
+@@ -274,10 +281,7 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute_with_token_tiles(
+         return compute([&] { return build_graph(0); }, n_threads, false);
+     }
+ 
+-    const auto manager       = residency_manager.lock();
+-    const size_t context_cap = manager ? manager->context_vram_limit(runtime_backend) : 0;
+-    const size_t runner_cap  = execution_session_.max_backend_bytes();
+-    const size_t budget      = context_cap && runner_cap ? std::min(context_cap, runner_cap) : std::max(context_cap, runner_cap);
++    const size_t budget      = compute_budget();
+     const bool cached        = token_tile_hint_ && token_tile_hint_->budget == budget && token_tile_hint_->shape_key == shape_key &&
+                                (token_tile_hint_->rows == 0 ||
+                                 (token_tile_hint_->rows >= smallest_tile && token_tile_hint_->rows <= largest_tile &&
+diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
+index 113e10a..6926b4c 100644
+--- a/src/core/ggml_runner.h
++++ b/src/core/ggml_runner.h
+@@ -261,6 +261,8 @@ protected:
+         return execution_session_.compute_bytes();
+     }
+ 
++    size_t compute_budget() const;
++
+     bool has_cache_tensors() const {
+         return !execution_session_.cache().empty();
+     }
+@@ -270,7 +272,7 @@ public:
+ 
+     bool runner_started() const { return execution_session_.started(); }
+ 
+-    void runner_end();
++    virtual void runner_end();
+ 
+ public:
+     virtual std::string get_desc() = 0;
+diff --git a/src/model/diffusion/wan.hpp b/src/model/diffusion/wan.hpp
+index 185e1af..028bfaf 100644
+--- a/src/model/diffusion/wan.hpp
++++ b/src/model/diffusion/wan.hpp
+@@ -3,6 +3,9 @@
+ 
+ #include <algorithm>
+ #include <cinttypes>
++#include <cstdlib>
++#include <cstring>
++#include <numeric>
+ #include <map>
+ #include <memory>
+ #include <utility>
+@@ -100,6 +103,16 @@ namespace WAN {
+         }
+     };
+ 
++    // A query tile still attends to every token of this layer and step.
++    // Only text projections can outlive a forward pass.
++    struct WanWork {
++        int64_t ffn_rows   = 0;
++        int64_t query_rows = 0;
++        ggml_tensor* rows  = nullptr;
++        std::string slot;
++        bool hit = false;
++    };
++
+     class WanSelfAttention : public GGMLBlock {
+     public:
+         int64_t num_heads;
+@@ -126,6 +139,42 @@ namespace WAN {
+             }
+         }
+ 
++        ggml_tensor* tiled(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, const WanWork& work) {
++            auto c = ctx->ggml_ctx;
++            auto q = std::static_pointer_cast<Linear>(blocks["q"]);
++            auto k = std::static_pointer_cast<Linear>(blocks["k"]);
++            auto v = std::static_pointer_cast<Linear>(blocks["v"]);
++            auto o = std::static_pointer_cast<Linear>(blocks["o"]);
++            auto nq = std::static_pointer_cast<UnaryBlock>(blocks["norm_q"]);
++            auto nk = std::static_pointer_cast<UnaryBlock>(blocks["norm_k"]);
++            auto heads = [&](ggml_tensor* t) {
++                return ggml_reshape_4d(c, t, head_dim, num_heads, t->ne[1], 1);
++            };
++            // Preserve the normal contiguous HIP Flash layout. Building leaf
++            // buffers per layer pins all 30 pairs for the entire graph.
++            auto key = Rope::apply_rope(ctx, heads(nk->forward(ctx, k->forward(ctx, x))), pe, true);
++            key = ggml_cast(c, key, GGML_TYPE_F16);
++            ctx->expand_graph(key);
++            auto values = ggml_permute(c, heads(v->forward(ctx, x)), 0, 2, 1, 3);
++            auto value = ggml_cast(c, ggml_ext_cont(ctx, values), GGML_TYPE_F16);
++            ctx->expand_graph(value);
++            // All K/V reads are complete before the first in-place row write.
++            // Each query then consumes its own rows exactly once.
++            auto result = x;
++            ggml_ext_for_each_token_tile(ctx, x, 0, x->ne[1], work.query_rows, true,
++                [&](ggml_tensor* input, int64_t start, int64_t stop) {
++                    auto part = ggml_ext_slice(ctx, pe, 3, start, stop, false);
++                    auto query = Rope::apply_rope(ctx, heads(nq->forward(ctx, q->forward(ctx, input))), part, true);
++                    auto out = ggml_flash_attn_ext(c, query, key, value, nullptr, 1.f / std::sqrt(float(head_dim)), 0, 0);
++                    ggml_prec_set_acc(out, GGML_PREC_F32);
++                    out = ggml_reshape_3d(c, out, x->ne[0], stop - start, 1);
++                    auto rows = ggml_ext_slice(ctx, work.rows, 0, start, stop, false);
++                    result = ggml_set_rows(c, result, o->forward(ctx, out), rows);
++                    ctx->expand_graph(result);
++                });
++            return result;
++        }
++
+         virtual ggml_tensor* forward(GGMLRunnerContext* ctx,
+                                      ggml_tensor* x,
+                                      ggml_tensor* pe,
+@@ -180,6 +229,33 @@ namespace WAN {
+                              bool qk_norm = true,
+                              float eps    = 1e-6)
+             : WanCrossAttention(dim, num_heads, qk_norm, eps) {}
++        // Use exactly the F16 K/V layout and F32 accumulation of ggml_ext_attention_ext.
++        ggml_tensor* cached(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* context,
++                            const std::string& prefix, bool hit) {
++            auto c = ctx->ggml_ctx;
++            auto project = [&](const char* name, ggml_tensor* src) {
++                return std::static_pointer_cast<Linear>(blocks[name])->forward(ctx, src);
++            };
++            auto heads = [&](ggml_tensor* t) {
++                t = ggml_reshape_4d(c, t, head_dim, num_heads, t->ne[1], 1);
++                return ggml_ext_cont(ctx, ggml_permute(c, t, 0, 2, 1, 3));
++            };
++            auto q = heads(std::static_pointer_cast<UnaryBlock>(blocks["norm_q"])->forward(ctx, project("q", x)));
++            auto k = ctx->load_cache_tensor(prefix + ".k");
++            auto v = ctx->load_cache_tensor(prefix + ".v");
++            if (!hit) {
++                ctx->expand_graph(q);
++                auto key = std::static_pointer_cast<UnaryBlock>(blocks["norm_k"])->forward(ctx, project("k", context));
++                k = ggml_cast(c, heads(key), GGML_TYPE_F16);
++                v = ggml_cast(c, heads(project("v", context)), GGML_TYPE_F16);
++                ctx->persist_cache_tensor(prefix + ".k", k);
++                ctx->persist_cache_tensor(prefix + ".v", v);
++            }
++            auto out = ggml_flash_attn_ext(c, q, k, v, nullptr, 1.f / std::sqrt(float(head_dim)), 0, 0);
++            ggml_prec_set_acc(out, GGML_PREC_F32);
++            return project("o", ggml_reshape_3d(c, out, x->ne[0], x->ne[1], 1));
++        }
++
+         ggml_tensor* forward(GGMLRunnerContext* ctx,
+                              ggml_tensor* x,
+                              ggml_tensor* context,
+@@ -352,7 +428,8 @@ namespace WAN {
+                                      ggml_tensor* e,
+                                      ggml_tensor* pe,
+                                      ggml_tensor* context,
+-                                     int64_t context_img_len = 257) {
++                                     int64_t context_img_len = 257,
++                                     const WanWork& work = {}, int layer = 0) {
+             // x: [N, n_token, dim]
+             // e: [N, 6, dim] or [N, T, 6, dim]
+             // context: [N, context_img_len + context_txt_len, dim]
+@@ -372,22 +449,38 @@ namespace WAN {
+ 
+             // self-attention
+             auto y = modulate_time(ctx, norm1->forward(ctx, x), es[0], es[1]);
+-            y      = self_attn->forward(ctx, y, pe);
++            y = work.query_rows ? self_attn->tiled(ctx, y, pe, work) : self_attn->forward(ctx, y, pe);
+ 
+             x = ggml_add(ctx->ggml_ctx, x, modulate_mul(ctx->ggml_ctx, y, es[2]));
+ 
+             // cross-attention
+-            x = ggml_add(ctx->ggml_ctx,
+-                         x,
+-                         cross_attn->forward(ctx, norm3->forward(ctx, x), context, context_img_len));
++            auto normalized = norm3->forward(ctx, x);
++            auto cross = work.slot.empty()
++                             ? cross_attn->forward(ctx, normalized, context, context_img_len)
++                             : std::static_pointer_cast<WanT2VCrossAttention>(cross_attn)->cached(
++                                   ctx, normalized, context, work.slot + std::to_string(layer), work.hit);
++            x = ggml_add(ctx->ggml_ctx, x, cross);
+ 
+             // ffn
+             y = modulate_time(ctx, norm2->forward(ctx, x), es[3], es[4]);
+ 
+-            y = ffn_0->forward(ctx, y);
+-            // Keep GELU out-of-place so it can fuse with ConvRot quantization.
+-            y = ggml_ext_gelu(ctx, y);
+-            y = ffn_2->forward(ctx, y);
++            auto ffn = [&](ggml_tensor* input) {
++                // Keep GELU out-of-place so it can fuse with ConvRot quantization.
++                return ffn_2->forward(ctx, ggml_ext_gelu(ctx, ffn_0->forward(ctx, input)));
++            };
++            if (work.ffn_rows) {
++                // y is a disposable modulation result, never the residual.
++                auto result = y;
++                ggml_ext_for_each_token_tile(ctx, y, 0, y->ne[1], work.ffn_rows, true,
++                    [&](ggml_tensor* input, int64_t start, int64_t stop) {
++                        auto rows = ggml_ext_slice(ctx, work.rows, 0, start, stop, false);
++                        result = ggml_set_rows(ctx->ggml_ctx, result, ffn(input), rows);
++                        ctx->expand_graph(result);
++                    });
++                y = result;
++            } else {
++                y = ffn(y);
++            }
+ 
+             x = ggml_add(ctx->ggml_ctx, x, modulate_mul(ctx->ggml_ctx, y, es[5]));
+ 
+@@ -674,7 +767,8 @@ namespace WAN {
+                                   float vace_strength           = 1.f,
+                                   int64_t N                     = 1,
+                                   ggml_tensor* audio_embed      = nullptr,
+-                                  ggml_tensor* reference_latent = nullptr) {
++                                  ggml_tensor* reference_latent = nullptr,
++                                  const WanWork& work = {}) {
+             // x: [N*C, T, H, W], C => in_dim
+             // vace_context: [N*vace_in_dim, T, H, W]
+             // timestep: [N,] or [T]
+@@ -748,9 +842,11 @@ namespace WAN {
+             e0      = time_projection_1->forward(ctx, e0);
+             e0      = ggml_reshape_4d(ctx->ggml_ctx, e0, e0->ne[0] / 6, 6, e0->ne[1], e0->ne[2]);  //  [N, 6, dim] or [N, T, 6, dim]
+ 
+-            context = text_embedding_0->forward(ctx, context);
+-            context = ggml_ext_gelu(ctx, context);
+-            context = text_embedding_2->forward(ctx, context);  // [N, context_txt_len, dim]
++            if (!work.hit) {
++                context = text_embedding_0->forward(ctx, context);
++                context = ggml_ext_gelu(ctx, context);
++                context = text_embedding_2->forward(ctx, context);
++            }
+ 
+             int64_t context_img_len = 0;
+             if (clip_fea != nullptr) {
+@@ -789,7 +885,7 @@ namespace WAN {
+             for (int i = 0; i < config.num_layers; i++) {
+                 auto block = std::dynamic_pointer_cast<WanAttentionBlock>(blocks["blocks." + std::to_string(i)]);
+ 
+-                x = block->forward(ctx, x, e0, pe, context, context_img_len);
++                x = block->forward(ctx, x, e0, pe, context, context_img_len, work, i);
+ 
+                 auto iter = config.vace_layers_mapping.find(i);
+                 if (iter != config.vace_layers_mapping.end()) {
+@@ -832,7 +928,8 @@ namespace WAN {
+                              float vace_strength           = 1.f,
+                              int64_t N                     = 1,
+                              ggml_tensor* audio_embed      = nullptr,
+-                             ggml_tensor* reference_latent = nullptr) {
++                             ggml_tensor* reference_latent = nullptr,
++                             const WanWork& work = {}) {
+             // Forward pass of DiT.
+             // x: [N*C, T, H, W]
+             // timestep: [N,]
+@@ -860,7 +957,7 @@ namespace WAN {
+                 t_len           = ((x->ne[2] + (std::get<0>(config.patch_size) / 2)) / std::get<0>(config.patch_size));
+             }
+ 
+-            auto out = forward_orig(ctx, x, timestep, context, pe, clip_fea, vace_context, vace_strength, N, audio_embed, reference_latent);  // [N, (t_len [+t_ref]) *h_len*w_len, pt*ph*pw*C]
++            auto out = forward_orig(ctx, x, timestep, context, pe, clip_fea, vace_context, vace_strength, N, audio_embed, reference_latent, work);
+ 
+             if (reference_latent != nullptr) {
+                 // Exclude reference tokens from the generated video.
+@@ -881,6 +978,86 @@ namespace WAN {
+ 
+     struct WanRunner : public DiffusionModelRunner {
+         sd::PECache pe_cache_;
++        sd::Tensor<int32_t> indices_;
++        std::vector<sd::Tensor<float>> prompts_;
++        int64_t tokens_ = 0, ffn_ = 0, query_ = 0;
++        size_t budget_ = 0;
++        bool cache_allowed_ = false;
++
++        static int64_t setting(const char* name) {
++            const char* s = std::getenv(name);
++            if (!s || !*s) return 0;
++            char* end = nullptr;
++            auto n = std::strtol(s, &end, 10);
++            return !*end && n > 0 && n <= 65536 ? n : 0;
++        }
++
++        bool supports_flash(int64_t rows, int64_t keys) const {
++            // Probe the actual packed tensors before replacing the generic
++            // attention path, which can fall back when Flash isn't supported.
++            std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
++                ggml_init({4 * ggml_tensor_overhead(), nullptr, true}), ggml_free);
++            auto c = ctx.get();
++            if (!c) return false;
++            auto q = ggml_new_tensor_3d(c, GGML_TYPE_F32, 128, rows, 24);
++            auto k = ggml_new_tensor_3d(c, GGML_TYPE_F16, 128, keys, 24);
++            auto v = ggml_new_tensor_3d(c, GGML_TYPE_F16, 128, keys, 24);
++            return ggml_backend_supports_op(runtime_backend, ggml_flash_attn_ext(c, q, k, v, nullptr, 1.f, 0, 0));
++        }
++
++        bool valid_tile(int64_t rows, bool query) const {
++            // Leave ample metadata space even for the last, shorter tile.
++            if (rows < 256 || rows >= tokens_ || tokens_ > 32 * rows) return false;
++            if (!query) return true;
++            // Keep all query launches, including the tail, in the long-sequence
++            // regime of hip_attention.cu::use_packed_kv. Short query blocks
++            // can select a different numerical path even for the same keys.
++            if (rows < 1536 || (tokens_ % rows && tokens_ % rows < 1536)) return false;
++            return supports_flash(rows, tokens_) && (!(tokens_ % rows) || supports_flash(tokens_ % rows, tokens_));
++        }
++
++        int64_t smaller(int64_t now, bool query) const {
++            if (query) {
++                // Balance the last block instead of leaving a tiny remainder.
++                for (int64_t count = 2; count <= 32 && 1536 * count <= tokens_; count *= 2) {
++                    const int64_t rows = ((tokens_ + count * 256 - 1) / (count * 256)) * 256;
++                    if ((!now || rows < now) && valid_tile(rows, true)) return rows;
++                }
++                return 0;
++            }
++            for (int64_t n : {8192, 4096, 2048, 1024, 512}) {
++                if ((!now || n < now) && valid_tile(n, false)) return n;
++            }
++            return 0;
++        }
++
++        // The cache belongs to the runner's current execution session. Compare the
++        // full conditioning tensor, including padding, never a recycled pointer.
++        void select_slot(WanWork& work, const sd::Tensor<float>& text) {
++            if (!has_cache_tensors()) prompts_.clear();
++            if (!cache_allowed_ || text.dim() < 2 || text.shape()[1] > 512 ||
++                text.numel() != 4096 * text.shape()[1] || text.empty()) return;
++            size_t slot = 0;
++            for (; slot < prompts_.size(); ++slot) {
++                const auto& key = prompts_[slot];
++                if (key.shape() == text.shape() &&
++                    !std::memcmp(key.data(), text.data(), text.numel() * sizeof(float))) break;
++            }
++            if (slot >= 2) return;
++            if (slot == prompts_.size() && !supports_flash(tokens_, text.shape()[1])) return;
++            work.slot = "wan.text." + std::to_string(slot) + ".";
++            work.hit = slot < prompts_.size();
++            if (work.hit) {
++                for (int i = 0; i < config.num_layers; ++i) {
++                    const auto prefix = work.slot + std::to_string(i);
++                    if (!get_cache_tensor_by_name(prefix + ".k") || !get_cache_tensor_by_name(prefix + ".v")) {
++                        work.slot.clear();
++                        work.hit = false;
++                        return;
++                    }
++                }
++            }
++        }
+ 
+     public:
+         std::string desc = "wan";
+@@ -894,7 +1071,7 @@ namespace WAN {
+                   SDVersion version                                   = VERSION_WAN2,
+                   std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
+             : DiffusionModelRunner(backend, prefix, weight_manager),
+-              config(WanConfig::detect_from_weights(tensor_storage_map, prefix)) {
++              config(WanConfig::detect_from_weights(tensor_storage_map, prefix)), version(version) {
+             if (config.num_layers == 30) {
+                 if (version == VERSION_WAN2_2_TI2V) {
+                     desc             = "Wan2.2-TI2V-5B";
+@@ -970,6 +1147,13 @@ namespace WAN {
+             return desc;
+         }
+ 
++        void runner_end() override {
++            GGMLRunner::runner_end();
++            prompts_.clear();
++            indices_ = {};
++            tokens_ = 0;
++        }
++
+         void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors, const std::string& prefix) override {
+             wan.get_param_tensors(tensors, prefix);
+         }
+@@ -983,12 +1167,17 @@ namespace WAN {
+                                  const sd::Tensor<float>& vace_context_tensor    = {},
+                                  float vace_strength                             = 1.f,
+                                  const sd::Tensor<float>& audio_embed_tensor     = {},
+-                                 const sd::Tensor<float>& ref_latent_tensor      = {}) {
+-            ggml_cgraph* gf = new_graph_custom(WAN_GRAPH_SIZE);
++                                 const sd::Tensor<float>& ref_latent_tensor      = {},
++                                 WanWork work = {}) {
++            const bool tiled = work.ffn_rows || work.query_rows;
++            ggml_cgraph* gf = new_graph_custom(tiled ? 65536 : WAN_GRAPH_SIZE);
++            if (tiled) {
++                work.rows = make_input(indices_);
++            }
+ 
+             ggml_tensor* x               = make_input(x_tensor);
+             ggml_tensor* timesteps       = make_input(timesteps_tensor);
+-            ggml_tensor* context         = make_optional_input(context_tensor);
++            ggml_tensor* context         = work.hit ? nullptr : make_optional_input(context_tensor);
+             ggml_tensor* clip_fea        = make_optional_input(clip_fea_tensor);
+             ggml_tensor* c_concat        = make_optional_input(c_concat_tensor);
+             ggml_tensor* time_dim_concat = make_optional_input(time_dim_concat_tensor);
+@@ -1031,7 +1220,7 @@ namespace WAN {
+                 x = ggml_concat(compute_ctx, x, c_concat, 3);
+             }
+ 
+-            auto runner_ctx = get_context();
++            auto runner_ctx = get_context(tiled || !work.slot.empty() ? gf : nullptr);
+ 
+             ggml_tensor* out = wan.forward(&runner_ctx,
+                                            x,
+@@ -1044,7 +1233,8 @@ namespace WAN {
+                                            vace_strength,
+                                            1,
+                                            audio_embed,
+-                                           ref_latent);
++                                           ref_latent,
++                                           work);
+ 
+             ggml_build_forward_expand(gf, out);
+ 
+@@ -1062,11 +1252,87 @@ namespace WAN {
+                                   float vace_strength                      = 1.f,
+                                   const sd::Tensor<float>& audio_embed     = {},
+                                   const sd::Tensor<float>& ref_latent      = {}) {
+-            auto get_graph = [&]() -> ggml_cgraph* {
+-                return build_graph(x, timesteps, context, clip_fea, c_concat, time_dim_concat, vace_context, vace_strength, audio_embed, ref_latent);
++            WanWork work;
++            auto run = [&] {
++                return GGMLRunner::compute([&] {
++                    return build_graph(x, timesteps, context, clip_fea, c_concat, time_dim_concat,
++                                       vace_context, vace_strength, audio_embed, ref_latent, work);
++                }, n_threads, false);
+             };
+-
+-            return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), x.dim());
++            // TI2V uses the T2V cross-attention path. Its optional y input is
++            // not concatenated with text (only the dedicated I2V model does so).
++            if (version != VERSION_WAN2_2_TI2V || config.model_type != "t2v" || config.num_layers != 30 ||
++                !setting("KVMEM_WAN_PLAN") || !can_segment_graph() || !sd_backend_is(runtime_backend, "ROCm") ||
++                attn_type != SDAttentionType::FLASH || weight_adapter || attn_scale > 0.f ||
++                !c_concat.empty() || !time_dim_concat.empty() || !vace_context.empty() ||
++                !audio_embed.empty() || !ref_latent.empty() ||
++                !(x.dim() == 4 || (x.dim() == 5 && x.shape()[4] == 1)) ||
++                x.shape()[0] % 2 || x.shape()[1] % 2) {
++                if (setting("KVMEM_WAN_PROFILE")) LOG_INFO("wan-plan bypass: using native attention");
++                return restore_trailing_singleton_dims(run(), x.dim());
++            }
++            const int64_t tokens = (x.shape()[0] / 2) * (x.shape()[1] / 2) * x.shape()[2];
++            const size_t budget = compute_budget();
++            if (!runner_started() || tokens_ != tokens || budget_ != budget) {
++                tokens_ = tokens;
++                budget_ = budget;
++                const auto ffn = setting("KVMEM_WAN_TILE_ROWS");
++                const auto query = setting("KVMEM_WAN_QUERY_ROWS");
++                ffn_ = valid_tile(ffn, false) ? ffn : 0;
++                query_ = valid_tile(query, true) ? query : 0;
++                size_t free = 0, total = 0, cached = 0;
++                sd_backend_get_buffer_cache_memory(ggml_backend_get_device(runtime_backend), free, total, cached);
++                cache_allowed_ = setting("KVMEM_WAN_KV") && (!budget || budget >= (size_t(8) << 30)) &&
++                                 free + cached >= (size_t(1) << 30);
++                if (setting("KVMEM_WAN_PROFILE")) {
++                    LOG_INFO("wan-plan init available=%.1fMiB cache=%d", (free + cached) / 1048576., int(cache_allowed_));
++                }
++            }
++            select_slot(work, context);
++            struct Restore {
++                bool& flag;
++                bool saved;
++                ~Restore() { flag = saved; }
++            } scope{capacity_failure_recoverable, capacity_failure_recoverable};
++            for (;;) {
++                work.ffn_rows = ffn_;
++                work.query_rows = query_;
++                if ((ffn_ || query_) && indices_.numel() != tokens) {
++                    indices_.resize({tokens});
++                    std::iota(indices_.values().begin(), indices_.values().end(), 0);
++                }
++                const bool drop_cache = !work.slot.empty() || has_cache_tensors();
++                // A device shortfall must reach the caller even on the last
++                // shape: the console can release its worker and offload.
++                capacity_failure_recoverable = true;
++                const bool profile = setting("KVMEM_WAN_PROFILE") != 0;
++                const auto start = profile ? ggml_time_us() : 0;
++                auto result = run();
++                if (profile) {
++                    LOG_INFO("wan-plan tokens=%lld ffn=%lld query=%lld kv=%s workspace=%.1fMiB budget=%.1fMiB wall=%.2fms",
++                             (long long)tokens, (long long)ffn_, (long long)query_,
++                             work.slot.empty() ? "off" : work.hit ? "hit" : "build",
++                             reusable_compute_buffer_bytes() / 1048576., budget / 1048576., (ggml_time_us() - start) / 1000.);
++                }
++                if (result || !device_capacity_failure()) {
++                    if (result && !work.slot.empty() && !work.hit) prompts_.push_back(context);
++                    return restore_trailing_singleton_dims(std::move(result), x.dim());
++                }
++                if (drop_cache) {
++                    free_cache_ctx_and_buffer();
++                    cache_allowed_ = false;
++                    prompts_.clear();
++                    work = {};
++                } else if (const auto next_ffn = smaller(ffn_, false)) {
++                    ffn_ = next_ffn;
++                } else if (const auto next_query = smaller(query_, true)) {
++                    query_ = next_query;
++                } else {
++                    return {};
++                }
++                LOG_INFO("wan-plan capacity retry: drop_kv=%d ffn=%lld query=%lld",
++                         int(drop_cache), (long long)ffn_, (long long)query_);
++            }
+         }
+ 
+         sd::Tensor<float> compute(int n_threads,

@@ -6,7 +6,30 @@
     "base_commit": "0a45f1ec4c4dde81ac8fe1b231bed42756498649",
     "license_file": "backends/stable-diffusion.cpp/LICENSE",
     "optional": true,
-    "submodules": ["ggml", "thirdparty/libwebp", "thirdparty/libwebm"]
+    "submodules": [
+      "ggml",
+      "thirdparty/libwebp",
+      "thirdparty/libwebm"
+    ],
+    "patched_tree": "5a0ce7367d860a8d8c04cf8dd8d26adb44673d0b",
+    "patches": [
+      {
+        "id": "wan-hip-vae",
+        "path": "backends/patches/diffusion-wan-hip-vae.patch",
+        "sha256": "76de017aac0410c7b127d7914dc32153f5d9c96e86a6ac9561cec5ff6abc05b7",
+        "requires": [],
+        "after_tree": "7e2c36837576d135cfaf9ccf2bab6e2c0226276e"
+      },
+      {
+        "id": "wan-hip-plan",
+        "path": "backends/patches/diffusion-wan-hip-plan.patch",
+        "sha256": "e24209320b4004341237e0c1c7172000b0d761b295f128c986d31722c6c443b3",
+        "requires": [
+          "wan-hip-vae"
+        ],
+        "after_tree": "5a0ce7367d860a8d8c04cf8dd8d26adb44673d0b"
+      }
+    ]
   },
   "llamacpp": {
     "path": "backends/llamacpp",

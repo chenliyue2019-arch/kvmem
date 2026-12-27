@@ -82,8 +82,8 @@ def verify_patch_series(directory, entry, patches):
 
 def prepare(name, entry, check_only):
     directory = ROOT / entry['path']
-    if name == 'diffusion':
-        # This unpatched, independent worker needs neither the upstream web UI
+    if name == 'diffusion' and (ROOT / '.git').exists():
+        # This independent worker needs neither the upstream web UI
         # nor the CUDA-only CUTLASS checkout for HIP.
         if not check_only and not (directory / '.git').exists():
             git(ROOT, 'submodule', 'update', '--init', '--depth', '1', '--', entry['path'])
@@ -95,8 +95,6 @@ def prepare(name, entry, check_only):
         status = git(directory, 'submodule', 'status', '--', *modules).stdout.splitlines()
         if len(status) != len(modules) or any(not line.startswith(' ') for line in status):
             raise RuntimeError(f'{name}: missing or mismatched dependencies')
-        print(f'{name}: {entry["base_commit"][:12]} ready', flush=True)
-        return
     patches = patch_series(name, entry)
     # Exported source bundles contain prepared sources and a per-file manifest, without Git metadata.
     if not (ROOT / '.git').exists():

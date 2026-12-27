@@ -227,6 +227,31 @@ class Worker:
         self.request(path + '/cancel', {}, timeout=3)
 
 
+def wan_budget(options, total, free):
+    """Choose a managed budget in GiB for the tested 16 GiB HIP class."""
+    if not 14 <= total <= 18 or free < 14:
+        return 0
+    if os.getenv('KVMEM_WAN_PLAN', '1') != '1':
+        return 11
+    # One pass at a time, one patch per 32x32 pixels and four source frames.
+    # Allow 4 GiB DiT, 540 MiB for CFG K/V including staging, 1 GiB
+    # headroom and ~160 KiB per token for the measured untiled graph.
+    tokens = (options['width'] // 32) * (options['height'] // 32) * ((options['num_frames'] - 1) // 4 + 1)
+    mib = 4096 + 540 + 1024 + (160 * tokens + 1023) // 1024
+    return max(8, min(11, (mib + 1023) // 1024))
+
+
+def worker_environment(options):
+    """Scope HIP optimizations to the child. Keep explicit diagnostic overrides."""
+    env = os.environ.copy()
+    env.setdefault('KVMEM_WAN_PLAN', '1')
+    env.setdefault('KVMEM_WAN_ROLLING', env['KVMEM_WAN_PLAN'])
+    # Building two FP16 caches has no reuse in a one-step Euler preview.
+    reuse = options['steps'] > 1 and not 0 < options['max_vram'] < 8
+    env.setdefault('KVMEM_WAN_KV', env['KVMEM_WAN_PLAN'] if reuse else '0')
+    return env
+
+
 @contextmanager
 def launch(backend, options, directory, log):
     from launcher.process_linux import OwnedProcess
@@ -239,7 +264,7 @@ def launch(backend, options, directory, log):
             probe.bind(('127.0.0.1', 0))
             port = probe.getsockname()[1]
         argv = backend.command(options, port, key_file)
-        process = OwnedProcess(argv[0], log, args=argv[1:], cwd=workdir)
+        process = OwnedProcess(argv[0], log, env=worker_environment(options), args=argv[1:], cwd=workdir)
         try:
             yield Worker(process, port, key)
         finally:

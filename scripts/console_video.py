@@ -1,5 +1,6 @@
 """Serial Wan generation and optional postprocessing on the console's GPU."""
 from collections import deque
+from contextlib import ExitStack
 import base64
 import http.client
 import json
@@ -14,7 +15,7 @@ import threading
 import time
 
 from launcher.diffusion import (POST_DEFAULTS, VideoBackend, VideoMemoryError, launch, normalize_request,
-                                segment_frames, video_payload)
+                                segment_frames, video_payload, wan_budget)
 from console_memory import OOM
 
 JOB_PATH = re.compile(r'/v1/videos/(video_[0-9a-f]{24})(?:/(content|original|cancel|postprocess))?')
@@ -71,6 +72,7 @@ class VideoQueue:
         self.active = None
         self.gpu_snapshot = None
         self.segment = None
+        self._continuation = None
         self.cancelled = threading.Event()
         self.closing = False
         self.lock = control.lock
@@ -265,20 +267,43 @@ class VideoQueue:
                                 need_gib=round(needed / 2**30, 1), remaining=round(remaining)))
             self.cancelled.wait(min(1, remaining))
 
+    def _release_continuation(self):
+        if self._continuation:
+            resources, _, _ = self._continuation
+            self._continuation = None
+            resources.close()
+
     def _generate(self, options, image):
         path = self.directory / 'video.log'
-        with self.private_log(path, truncate=True) as log:
+        with ExitStack() as resources:
+            if self._continuation:
+                _, worker, _ = self._continuation
+                resources.callback(self._release_continuation)
+                offset = path.stat().st_size
+            else:
+                log = resources.enter_context(self.private_log(path, truncate=True))
+                worker = resources.enter_context(launch(self.backend, options, self.directory, log))
+                offset = 0
             try:
-                with launch(self.backend, options, self.directory, log) as worker:
-                    return worker.generate(video_payload(options, image), self._progress, self.cancelled)
+                video = worker.generate(video_payload(options, image), self._progress, self.cancelled)
             except (RuntimeError, OSError, http.client.HTTPException) as error:
                 # A failed GPU allocation can surface as a generic prompt encoding error.
                 with path.open('rb') as stream:
-                    stream.seek(max(0, path.stat().st_size - 32768))
+                    stream.seek(max(offset, path.stat().st_size - 32768))
                     tail = stream.read(32768).decode('utf-8', errors='replace')
-                if OOM.search(tail) or re.search(r'hip(?:Malloc|Error)[^\n]*out of memory', tail, re.I):
+                # Intermediate prechecks are recoverable. Only diagnose the
+                # final attempt, including a rejection before hipMalloc.
+                final = tail.rsplit('wan-plan capacity retry:', 1)[-1]
+                if (OOM.search(final) or re.search(r'hip(?:Malloc|Error)[^\n]*out of memory', final, re.I)
+                        or 'device memory precheck on ' in final or 'device memory precheck on ' in str(error)):
                     raise VideoMemoryError('Insufficient GPU memory. Free VRAM or reduce resolution and frames.') from error
                 raise
+            if (self.segment == 1 and video and not self.cancelled.is_set()
+                    and os.getenv('KVMEM_WAN_REUSE', os.getenv('KVMEM_WAN_PLAN', '1')) == '1'):
+                # Owned by this serial job through the bridge only. No worker
+                # survives an error, cancellation, second pass or postprocessing.
+                self._continuation = (resources.pop_all(), worker, options)
+            return video
 
     def _original(self, record, image, media):
         if 'source_id' in record:
@@ -316,6 +341,7 @@ class VideoQueue:
                 (folder / 'joined.webm').replace(media)
         finally:
             self.segment = None
+            self._release_continuation()
 
     def _bridge(self, action, folder, first_count, options):
         self._progress({'stage': 'preparing' if action == 'check' else 'joining'})
@@ -331,21 +357,26 @@ class VideoQueue:
 
     def _render_clip(self, options, image, media):
         large = options['width'] * options['height'] > 832 * 480 or options['num_frames'] > 65
-        self._wait_for_memory(options, 8 if large else 6)
+        # A live worker already owns its working set. Waiting for that same
+        # amount again would deadlock against our own resident weights.
+        if not self._continuation:
+            self._wait_for_memory(options, 8 if large else 6)
         if self.cancelled.is_set():
             return
         self._progress({'stage': 'loading'})
         plan = options
-        if not options['max_vram'] and options['offload'] == 'auto':
+        if self._continuation:
+            previous = self._continuation[2]
+            plan = dict(options, offload=previous['offload'], max_vram=previous['max_vram'])
+        elif not options['max_vram'] and options['offload'] == 'auto':
             available = self._available()
             if available:
                 total, free = (value / 2**30 for value in available)
-                # On a 16 GiB card the last ~4 GiB of residency have very
-                # little effect on sampling, but compete with VAE workspaces.
-                if 14 <= total <= 18 and free >= 14:
-                    plan = dict(options, max_vram=11)
+                budget = wan_budget(options, total, free)
+                if budget:
+                    plan = dict(options, max_vram=budget)
         budgeted = plan
-        if self.post:
+        if self.post and not self._continuation:
             plan = self.post.wan_options(plan)
         try:
             video = self._generate(plan, image)
