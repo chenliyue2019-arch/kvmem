@@ -96,33 +96,39 @@
       <label>反向提示词<textarea name="negative_prompt" rows="2" maxlength="8192"></textarea></label>
       <div class="v-fields">
         <label>分辨率<select name="size">
-          <option>512 × 288</option><option selected>832 × 480</option><option>1280 × 704</option>
-          <option>512 × 512</option><option>480 × 832</option><option>704 × 1280</option>
+          <option>512 × 288</option><option selected>832 × 480</option><option>960 × 544</option><option>1248 × 704</option><option>1280 × 704</option>
+          <option>512 × 512</option><option>480 × 832</option><option>704 × 1248</option><option>704 × 1280</option>
         </select></label>
-        <label>帧数<input type="number" name="num_frames" min="5" max="121" step="4" value="33" required></label>
+        <label>帧数<input type="number" name="num_frames" min="5" max="241" step="4" value="33" required></label>
         <label>帧率 (FPS)<input type="number" name="fps" min="1" max="60" value="16" required></label>
         <label>种子（-1 随机）<input type="number" name="seed" min="-1" max="4294967295" value="-1" required></label>
         <label>采样步数<input type="number" name="steps" min="1" max="100" value="20" required></label>
         <label>CFG<input type="number" name="cfg_scale" min="1" max="30" step="any" value="6" required></label>
       </div>
+      <div id="v-length"><span>时长预设</span><button type="button" data-frames="33">≈ 2 s</button><button type="button" data-frames="81">≈ 5 s</button><button type="button" data-frames="161">≈ 10 s</button><button type="button" data-frames="241">≈ 15 s</button></div>
+      <small id="v-segments" hidden></small>
       <details><summary>采样与内存设置</summary>
         <div class="v-fields">
           <label>采样器<select name="sampler"><option value="euler">Euler</option><option value="heun">Heun</option><option value="dpm++2m">DPM++ 2M</option></select></label>
           <label>Flow shift<input type="number" name="flow_shift" min="0.1" max="30" step="any" value="3" required></label>
           <label>权重存放<select name="offload"><option value="auto">自动</option><option value="cpu">CPU</option><option value="disk">磁盘</option></select></label>
           <label>显存 (GiB)<input type="number" name="max_vram" min="0" max="1024" step="any" value="0" required></label>
+          <label>等待显存（秒）<input name="vram_wait" type="number" min="0" max="3600" value="120" required></label>
           <label>内存 (GiB)<input type="number" name="max_ram" min="0" max="16384" step="any" value="0" required></label>
         </div>
-        <small>显存填 0 自动预留 1 GiB，自动放置且保留后处理缓存时预留 3 GiB。内存填 0 使用后端默认值。</small>
+        <small>显存与内存填 0 自动分配。等待填 0 直接启动。</small>
         <label class="v-check"><input name="vae_tiling" type="checkbox" checked>VAE 时空分块</label>
+        <label class="v-check" id="v-fast"><input name="fast_vae" type="checkbox">快速分块（细节可能变化）</label>
         <label class="v-check"><input name="exclusive" type="checkbox">与本控制台的语言服务互斥</label>
       </details>
       <fieldset id="v-post">
         <legend>音效与插帧</legend>
         <div class="v-options">
           <label><input name="audio" type="checkbox"><span>生成音效</span><small>MMAudio Large 44K V2</small></label>
-          <label><input name="interpolate" type="checkbox"><span>2 倍插帧</span><small>RIFE 4.25</small></label>
+          <label><input name="interpolate" type="checkbox"><span>插帧</span><small>RIFE 4.25</small></label>
         </div>
+        <label id="v-factor" hidden>插帧倍数<select name="interpolation_factor"><option value="2">2×</option><option value="3">3×</option><option value="4">4×</option></select></label>
+        <label class="v-check"><input type="checkbox" name="upscale">高清增强（Real-ESRGAN，最高 1080p）</label>
         <div id="v-audio" hidden>
           <label>音效提示词<textarea name="audio_prompt" rows="2" maxlength="8192" placeholder="描述环境声或动作声，留空按画面生成"></textarea></label>
           <label>音频步数<input type="number" name="audio_steps" min="1" max="100" value="25" required></label>
@@ -138,7 +144,7 @@
       </div>
       <div id="v-meta"></div>
       <div id="v-actions" hidden>
-        <button id="v-cancel">取消任务</button><button id="v-reuse">复用参数</button>
+        <button id="v-cancel">取消任务</button><button id="v-reuse">复用参数</button><button id="v-continue">从尾帧续拍</button>
         <a id="v-download"></a><a id="v-original">下载原片</a>
         <button id="v-reprocess">按当前设置处理原片</button><button id="v-delete">删除</button>
       </div>

@@ -13,7 +13,8 @@ from unittest.mock import Mock, patch
 spec = importlib.util.spec_from_file_location('video_console', Path(__file__).resolve().parents[1] / 'scripts/local-console.py')
 console = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(console)
-from launcher.diffusion import COMPONENTS, VideoBackend, Worker, inspect_models, normalize_request, video_payload
+from launcher.diffusion import (COMPONENTS, VideoBackend, VideoMemoryError, Worker, inspect_models,
+                                normalize_request, output_size, segment_frames, video_payload)
 
 PROMPT = {'prompt': 'a sailboat on the sea'}
 WEBM = b'\x1aE\xdf\xa3webm'
@@ -21,6 +22,33 @@ IMAGE = 'data:image/png;base64,' + base64.b64encode(b'\x89PNG\r\n\x1a\n').decode
 
 
 class VideoRequestTests(unittest.TestCase):
+    def test_long_clip_and_output_limits(self):
+        for frames in range(5, 242, 4):
+            options, _ = normalize_request(dict(PROMPT, num_frames=frames))
+            parts = segment_frames(options['num_frames'])
+            self.assertTrue(all(5 <= n <= 121 and n % 4 == 1 for n in parts))
+            self.assertEqual(sum(parts) - len(parts) + 1, frames)
+        for data in [dict(num_frames=245), dict(num_frames=241, fps=15, audio=True),
+                     dict(interpolation_factor=1), dict(interpolation_factor=5), dict(upscale=1),
+                     dict(vram_wait=True), dict(vram_wait=3601), dict(fast_vae='off')]:
+            with self.subTest(data), self.assertRaises(ValueError):
+                normalize_request(dict(PROMPT, **data))
+        self.assertEqual(output_size(512, 288), (1920, 1080))
+        self.assertEqual(output_size(288, 512), (1080, 1920))
+        self.assertEqual(output_size(512, 512), (1080, 1080))
+        self.assertEqual(output_size(128, 128), (512, 512))
+        options, _ = normalize_request(dict(PROMPT, width=480, height=832, fast_vae=True))
+        tiles = video_payload(options, None)['vae_tiling_params']
+        self.assertEqual((tiles['tile_size_w'], tiles['tile_size_h']), (256, 240))
+
+    def test_visible_device_mapping(self):
+        from console_video import selected_gpu
+        devices = [dict(vendor='amd', uuid=f'GPU-{i}') for i in range(3)]
+        with patch.dict('os.environ', {'ROCR_VISIBLE_DEVICES': 'GPU-2,0', 'HIP_VISIBLE_DEVICES': '1,0'}):
+            self.assertEqual(selected_gpu(devices, 'ROCm0'), devices[0])
+            self.assertEqual(selected_gpu(devices, 'ROCm1'), devices[2])
+            self.assertIsNone(selected_gpu(devices, 'ROCm2'))
+
     def test_postprocessing_is_optional_and_never_forwarded_to_wan(self):
         options, _ = normalize_request(PROMPT)
         self.assertFalse(options['audio'] or options['interpolate'])
@@ -123,6 +151,83 @@ class VideoQueueTests(unittest.TestCase):
         thread.join(4)
         self.assertFalse(thread.is_alive())
         return self.queue.snapshot(job['id'])
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux postprocessor')
+    def test_segment_boundary_and_partial_recovery(self):
+        queue = self.queue
+        queue.post.inspect = Mock(return_value={'segments': True})
+
+        def bridge(action, folder, count, options):
+            self.assertEqual(count, 81)
+            if action == 'check':
+                self.assertFalse((folder / 'first.webm').exists())
+            elif action == 'tail':
+                (folder / 'tail.png').write_bytes(b'png')
+            else:
+                (folder / 'joined.webm').write_bytes(WEBM + b'joined')
+
+        queue._bridge = bridge
+        queue._generate = Mock(side_effect=[WEBM, WEBM, WEBM, VideoMemoryError('OOM')])
+        data = dict(PROMPT, num_frames=161, seed=2**32 - 1)
+        first = self.finish(data)
+        self.assertEqual(first['status'], 'completed')
+        self.assertEqual(first['bytes'], len(WEBM) + 6)
+        second_options, image = queue._generate.call_args.args
+        self.assertEqual((second_options['num_frames'], second_options['seed']), (81, 0))
+        self.assertEqual(image, 'data:image/png;base64,cG5n')
+        failed = self.finish(data)
+        self.assertEqual((failed['requested_frames'], failed['options']['num_frames']), (161, 81))
+        self.assertEqual(failed['error_code'], 'insufficient_vram')
+        restored = console.VideoQueue(self.control, console.private_log)
+        with restored.content(failed['id'], original=True) as stream:
+            self.assertEqual(stream.read(), WEBM)
+        self.assertNotIn('base64', str(restored.snapshot()))
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux postprocessor')
+    def test_long_clip_checks_dependencies_before_wan(self):
+        self.queue.post.inspect = Mock(return_value={'segments': True})
+        self.queue._generate = Mock()
+        with patch('console_video.subprocess.run', return_value=Mock(returncode=1)) as bridge:
+            job = self.finish(dict(PROMPT, num_frames=241))
+        self.assertEqual(bridge.call_args.args[0][3], 'check')
+        self.assertEqual(job['status'], 'failed')
+        self.assertIn('Pillow', job['error'])
+        self.queue._generate.assert_not_called()
+
+    def test_wait_for_memory_is_cancellable_and_preserves_manual_budget(self):
+        queue = self.queue
+        queue._generate = Mock(return_value=WEBM)
+        queue._available = Mock(return_value=(16 * 2**30, 2**30))
+        waiting = threading.Event()
+        queue._progress = lambda p: waiting.set() if p['stage'] == 'waiting_vram' else None
+        job = queue.submit(PROMPT)
+        self.assertTrue(waiting.wait(2))
+        thread = queue.thread
+        queue.cancel(job['id'])
+        thread.join(2)
+        queue._generate.assert_not_called()
+        self.assertEqual(queue.snapshot(job['id'])['status'], 'cancelled')
+        self.finish(dict(PROMPT, vram_wait=0, max_vram=7))
+        self.assertEqual(queue._generate.call_args.args[0]['max_vram'], 7)
+        queue._available.return_value = (16 * 2**30, 15 * 2**30)
+        self.assertEqual(self.finish(PROMPT)['options']['max_vram'], 0)
+        self.assertEqual(queue._generate.call_args.args[0]['max_vram'], 11)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux postprocessor')
+    def test_recover_oom_then_cancel_post_keeps_original(self):
+        queue = self.queue
+        queue._available = Mock(return_value=(16 * 2**30, 15 * 2**30))
+        queue._generate = Mock(side_effect=[VideoMemoryError('OOM'), WEBM])
+        queue.post.check = Mock()
+        queue.post.run = lambda *args: queue.cancel(queue.active)
+        job = self.finish(dict(PROMPT, audio=True, seed=137))
+        self.assertEqual(job['status'], 'cancelled')
+        self.assertEqual(queue._generate.call_count, 2)
+        retry = queue._generate.call_args.args[0]
+        self.assertEqual((retry['offload'], retry['max_vram'], retry['seed']), ('cpu', 8, 137))
+        restored = console.VideoQueue(self.control, console.private_log)
+        with restored.content(job['id'], original=True) as stream:
+            self.assertEqual(stream.read(), WEBM)
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux postprocessor')
     def test_optional_files_and_cache_preferences(self):

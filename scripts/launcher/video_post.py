@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 
-from launcher.diffusion import POST_DEFAULTS, VideoMemoryError
+from launcher.diffusion import POST_DEFAULTS, VideoMemoryError, output_size
 from launcher.process_linux import OwnedProcess
 
 DEFAULT_IDLE = 120
@@ -20,6 +20,7 @@ WEIGHTS = {
         'bigvgan_generator.pt': 489041291, 'config.json': 1403, 'open_clip_config.json': 735,
     },
     'interpolate': {'flownet_v4.25.pkl': 24636301},
+    'upscale': {'realesr-general-x4v3.pth': 4885111, 'realesr-general-wdn-x4v3.pth': 4885111},
 }
 
 
@@ -53,8 +54,10 @@ class PostProcessor:
         paths = [self.python, self.script]
         if feature == 'audio':
             paths.append(self.root / 'MMAudio/mmaudio/model/networks.py')
-        else:
+        elif feature == 'interpolate':
             paths.extend(self.root / 'rife425' / name for name in ('IFNet_HDv3_v4_25.py', 'warplayer.py'))
+        elif feature == 'upscale':
+            paths.append(self.script.with_name('upscale.py'))
         missing = [str(path) for path in paths if not path.is_file()]
         if not os.access(self.python, os.X_OK) and str(self.python) not in missing:
             missing.append(str(self.python))
@@ -77,11 +80,12 @@ class PostProcessor:
 
     def inspect(self):
         missing = {key: self._missing(key) for key in WEIGHTS}
+        segments = os.access(self.python, os.X_OK) and self.script.with_name('segments.py').is_file()
         with self.lock:
             if not self.busy and self.process and self.process.poll() is not None:
                 self._stop()
             remaining = self.idle + self.last_used - time.monotonic()
-            return dict(missing=missing, idle_seconds=self.idle, loaded=self.loaded,
+            return dict(missing=missing, segments=segments, idle_seconds=self.idle, loaded=self.loaded,
                         state='busy' if self.busy else 'idle' if self.process else 'stopped',
                         remaining_seconds=max(0, math.ceil(remaining)) if self.timer else None)
 
@@ -191,6 +195,8 @@ class PostProcessor:
     def run(self, source, options, progress, cancelled):
         keys = (*POST_DEFAULTS, 'width', 'height', 'num_frames', 'fps', 'seed')
         request = {key: options[key] for key in keys}
+        if options['upscale']:
+            request['target'] = output_size(options['width'], options['height'])
         start = time.monotonic()
         progress({'stage': 'post_loading'})
         with self.lock:
@@ -212,12 +218,14 @@ class PostProcessor:
                 except TimeoutError:
                     continue
                 if 'stage' in message:
-                    progress({'stage': message['stage']})
+                    progress(message)
                     continue
                 result = message.get('result')
-                factor = 2 if options['interpolate'] else 1
+                factor = options['interpolation_factor'] if options['interpolate'] else 1
                 samples = round(options['num_frames'] / options['fps'] * 44100) if options['audio'] else 0
                 expected = dict(frames=options['num_frames'] * factor, fps=options['fps'] * factor, samples=samples)
+                if options['upscale']:
+                    expected['width'], expected['height'] = request['target']
                 if result != expected or not source.with_suffix('.mp4').stat().st_size:
                     raise ValueError('Invalid postprocessor result')
                 success = True
@@ -226,7 +234,8 @@ class PostProcessor:
             with self.lock:
                 self.busy = False
                 if success and not cancelled.is_set():
-                    self.loaded = [name for name, key in [('MMAudio', 'audio_loaded'), ('RIFE', 'rife_loaded')]
+                    self.loaded = [name for name, key in [('MMAudio', 'audio_loaded'), ('RIFE', 'rife_loaded'),
+                                                          ('Real-ESRGAN', 'upscale_loaded')]
                                    if message.get(key)]
                     self.last_used = time.monotonic()
                     self._schedule()

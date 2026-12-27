@@ -14,6 +14,8 @@
   const stages = {
     queued: ['排队中', 'Queued'], loading: ['加载模型', 'Loading model'],
     waiting: ['等待推理', 'Waiting'], preparing: ['准备输入', 'Preparing inputs'],
+    waiting_vram: ['等待空闲显存', 'Waiting for VRAM'], joining: ['衔接视频', 'Joining clips'],
+    upscale: ['高清增强与编码', 'Enhancing and encoding'],
     conditioning: ['编码提示词', 'Encoding prompt'], sampling: ['视频去噪', 'Denoising'],
     vae_encode: ['编码起始帧', 'Encoding first frame'], vae_decode: ['解码视频帧', 'Decoding frames'],
     tiling: ['VAE 分块处理', 'Processing VAE tiles'],
@@ -99,7 +101,7 @@
   find('#v-release').onclick = () => changeCache(true);
 
   function showHardware(hardware) {
-    const gpu = hardware.gpus?.find(row => 'ROCm' + row.hip_ordinal === config.device);
+    const gpu = config.gpu;
     const gib = bytes => (bytes / 2 ** 30).toFixed(1);
     const details = [];
     if (gpu?.total_bytes && gpu.used_bytes != null) {
@@ -114,7 +116,13 @@
   function stage(job) {
     const progress = job.progress || {};
     const status = job.status === 'generating' ? progress.stage : job.status;
-    const label = tr(...(stages[status] || stages[job.status] || stages.generating));
+    let label = tr(...(stages[status] || stages[job.status] || stages.generating));
+    if (status === 'waiting_vram') {
+      label += ` · ${progress.free_gib} / ${progress.need_gib} GiB · ${progress.remaining} s`;
+    }
+    if (job.status === 'generating' && progress.segment) {
+      label = tr(`第 ${progress.segment}/2 段`, `Part ${progress.segment}/2`) + ' · ' + label;
+    }
     return job.status === 'generating' && progress.total > 0
       ? `${label} ${progress.completed} / ${progress.total}` : label;
   }
@@ -135,7 +143,8 @@
         const status = document.createElement('small');
         const mode = row.source_id ? tr('后处理', 'Effects') : row.mode.toUpperCase();
         status.textContent = [mode, row.post?.samples && tr('音效', 'Audio'),
-          row.post && row.options.interpolate && '2×', stage(row)].filter(Boolean).join(' · ');
+          row.post && row.options.interpolate && `${row.options.interpolation_factor || 2}×`,
+          row.post && row.options.upscale && 'HD', stage(row)].filter(Boolean).join(' · ');
         button.append(prompt, status);
         return button;
       }));
@@ -166,10 +175,15 @@
       original.download = selected + '.webm';
     }
     reprocess.hidden = !config?.post || !(ready || job?.original_bytes);
+    find('#v-continue').hidden = !(ready || job?.original_bytes);
     find('#v-stage').textContent = job ? stage(job) : tr('视频预览', 'Video preview');
-    find('#v-error').textContent = job?.error_code === 'insufficient_vram'
+    const error = job?.error_code === 'insufficient_vram'
       ? tr('显存不足。请释放显存，或降低分辨率和帧数后重试。', job.error)
       : job?.error || '';
+    find('#v-error').textContent = [error, job?.requested_frames
+      ? tr('已保存第一段，可从尾帧续拍。', 'First clip saved. Continue from its last frame.')
+      : !ready && job?.original_bytes && tr('原片已保存，可重新处理。', 'Original saved. Effects can be retried.')]
+      .filter(Boolean).join(' ');
     const bar = find('progress');
     bar.hidden = !active;
     if (job?.progress?.total) {
@@ -183,7 +197,8 @@
     find('#v-delete').hidden = active;
     const params = job?.options;
     find('#v-meta').textContent = job ? [new Date(job.created * 1000).toLocaleString(),
-      `${params.width} × ${params.height}`, `${job.post?.frames || params.num_frames} ${tr('帧', 'frames')}`,
+      `${job.post?.width || params.width} × ${job.post?.height || params.height}`,
+      `${(params.num_frames / params.fps).toFixed(2)} s`, `${job.post?.frames || params.num_frames} ${tr('帧', 'frames')}`,
       `${job.post?.fps || params.fps} FPS`, job.post?.samples && 'AAC 44.1 kHz', `Seed ${params.seed}`,
       ready && `${tr('总耗时', 'Total')} ${(job.finished - job.started).toFixed(1)} s`,
       job.post && `${tr('后处理', 'Effects')} ${job.post.seconds.toFixed(2)} s`].filter(Boolean).join(' · ') : '';
@@ -213,31 +228,50 @@
     find('#v-reference').hidden = !imageMode;
     upload.required = imageMode;
     upload.disabled = !imageMode;
+    const [width, height] = fields.size.value.split(' × ').map(Number);
+    const canTile = fields.vae_tiling.checked && config?.fast_tiles?.some(
+      ([w, h]) => w === Math.max(width, height) && h === Math.min(width, height));
+    find('#v-fast').hidden = fields.fast_vae.disabled = !canTile;
     const audio = fields.audio.checked;
     const interpolate = fields.interpolate.checked;
+    const upscale = fields.upscale.checked;
+    find('#v-factor').hidden = fields.interpolation_factor.disabled = !interpolate;
     find('#v-audio').hidden = fields.audio_steps.disabled = fields.audio_prompt.disabled = !audio;
     const fps = fields.fps.valueAsNumber;
     const seconds = fields.num_frames.valueAsNumber / fps;
-    const warning = effectWarning(seconds);
+    const long = fields.num_frames.valueAsNumber > 121;
+    find('#v-segments').hidden = !long;
+    find('#v-segments').textContent = tr('分两段生成，自动用上一段尾帧续拍。', 'Two clips, continued from the last frame.');
+    const warning = long && !config?.post?.segments
+      ? tr('超过 121 帧需要安装 PyAV 后处理环境。', 'More than 121 frames requires the PyAV environment.')
+      : effectWarning(seconds);
     find('#v-post-note').textContent = warning;
     find('#v-post-note').hidden = !warning;
     submit.disabled = sending || !config?.ready || !!warning;
     reprocess.disabled = sending;
     const output = [Number.isFinite(seconds) && `${seconds.toFixed(2)} s`,
-      interpolate && Number.isFinite(fps) && `${fps * 2} FPS`, (audio || interpolate) && 'MP4'];
+      interpolate && Number.isFinite(fps) && `${fps * Number(fields.interpolation_factor.value)} FPS`,
+      (audio || interpolate || upscale) && 'MP4'];
     find('#v-duration').textContent = output.filter(Boolean).join(' · ');
   }
   function effectWarning(seconds) {
     const missing = config?.post?.missing;
-    if ((fields.audio.checked && missing?.audio.length) || (fields.interpolate.checked && missing?.interpolate.length)) {
+    if (['audio', 'interpolate', 'upscale'].some(key => fields[key].checked && missing?.[key]?.length)) {
       return tr('请展开顶部模型状态，检查缺失的后处理组件。', 'Expand model status above to check the missing files.');
     }
-    if (fields.audio.checked && (seconds < 0.64 || seconds > 8)) {
-      return tr('音效支持 0.64 至 8 秒的原片。', 'Audio requires a 0.64 to 8 second original.');
+    if (fields.audio.checked && (seconds < 0.64 || seconds > 16)) {
+      return tr('音效支持 0.64 至 16 秒的原片。', 'Audio requires a 0.64 to 16 second original.');
     }
     return '';
   }
   form.oninput = updateForm;
+  find('#v-length').onclick = event => {
+    const count = event.target.dataset.frames;
+    if (!count) return;
+    fields.num_frames.value = count;
+    fields.fps.value = 16;
+    updateForm();
+  };
   upload.onchange = () => {
     if (reference.src) URL.revokeObjectURL(reference.src);
     reference.hidden = !upload.files.length;
@@ -261,15 +295,17 @@
       const options = {};
       for (const input of fields) {
         if (!input.name || input.matches(':disabled') || ['mode', 'size'].includes(input.name)) continue;
-        if (source && !['audio', 'audio_prompt', 'audio_steps', 'interpolate', 'exclusive'].includes(input.name)) continue;
+        if (source && !['audio', 'audio_prompt', 'audio_steps', 'interpolate', 'interpolation_factor',
+          'upscale', 'exclusive', 'vram_wait'].includes(input.name)) continue;
         if (input.type === 'checkbox') options[input.name] = input.checked;
+        else if (input.name === 'interpolation_factor') options[input.name] = Number(input.value);
         else if (input.type === 'number') options[input.name] = input.valueAsNumber;
         else options[input.name] = input.value;
       }
       if (source) {
-        if (!options.audio && !options.interpolate) {
+        if (!options.audio && !options.interpolate && !options.upscale) {
           fields.audio.focus();
-          throw new Error(tr('请先选择音效或插帧。', 'Choose audio or interpolation first.'));
+          throw new Error(tr('请先选择音效、插帧或高清增强。', 'Choose audio, interpolation or enhancement first.'));
         }
         if (!fields.audio_steps.reportValidity()) return;
         const warning = effectWarning(source.options.num_frames / source.options.fps);
@@ -306,8 +342,7 @@
   }
   find('#v-delete').onclick = () => changeJob(true);
   find('#v-cancel').onclick = () => changeJob(false);
-  find('#v-reuse').onclick = () => {
-    const job = jobs.find(row => row.id === selected);
+  function reuse(job) {
     form.reset();
     const size = `${job.options.width} × ${job.options.height}`;
     if (![...fields.size.options].some(option => option.value === size)) fields.size.add(new Option(size));
@@ -323,6 +358,44 @@
     upload.onchange();
     updateForm();
     fields.prompt.focus();
+  }
+  find('#v-reuse').onclick = () => reuse(jobs.find(row => row.id === selected));
+  find('#v-continue').onclick = async event => {
+    const button = event.currentTarget;
+    const job = jobs.find(row => row.id === selected);
+    if (!job) return;
+    const source = document.createElement('video');
+    button.disabled = true;
+    alertUser();
+    try {
+      await new Promise((resolve, reject) => {
+        source.onerror = () => reject(new Error(tr('无法读取原片', 'Cannot load original')));
+        source.onloadedmetadata = () => {
+          source.currentTime = (job.options.num_frames - .5) / job.options.fps;
+        };
+        source.onseeked = resolve;
+        source.src = `/v1/videos/${job.id}/original`;
+      });
+      const canvas = document.createElement('canvas');
+      canvas.width = source.videoWidth;
+      canvas.height = source.videoHeight;
+      canvas.getContext('2d').drawImage(source, 0, 0);
+      const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+      if (!png || job.id !== selected) return;
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([png], 'last-frame.png', { type: 'image/png' }));
+      reuse(job);
+      fields.mode.value = 'i2v';
+      fields.seed.value = -1;
+      upload.files = transfer.files;
+      upload.onchange();
+      updateForm();
+    } catch (error) { alertUser(error.message); }
+    finally {
+      source.removeAttribute('src');
+      source.load();
+      button.disabled = false;
+    }
   };
   window.addEventListener('kvmem-language-change', () => {
     find('#v-saved').textContent = '';

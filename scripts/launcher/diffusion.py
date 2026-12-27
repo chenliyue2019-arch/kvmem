@@ -14,7 +14,12 @@ import tempfile
 import time
 
 MODEL = 'wan2.2-ti2v-5b'
-POST_DEFAULTS = dict(audio=False, audio_prompt='', audio_steps=25, interpolate=False)
+POST_DEFAULTS = dict(audio=False, audio_prompt='', audio_steps=25, interpolate=False,
+                     interpolation_factor=2, upscale=False)
+# Landscape dimensions, reversed for portrait. Keep at least two latent
+# cells of overlap and avoid a mostly redundant row on 512 × 288 previews.
+FAST_TILES = {(512, 288): (288, 160), (832, 480): (240, 256),
+              (1248, 704): (240, 256), (1280, 704): (240, 256)}
 # File names from QuantStack, city96 and Comfy-Org. Both ComfyUI and flat
 # layouts are accepted. Only the console operator chooses the model root.
 COMPONENTS = {
@@ -26,6 +31,20 @@ COMPONENTS = {
 
 class VideoMemoryError(RuntimeError):
     """The selected GPU could not satisfy a video allocation."""
+
+
+def segment_frames(count):
+    """Two 4n+1 clips share their boundary frame."""
+    if count <= 121:
+        return (count,)
+    first = (count - 1) // 8 * 4
+    return first + 1, count - first
+
+
+def output_size(width, height):
+    long_side, short_side = max(width, height), min(width, height)
+    scale = min(1920 / long_side, 1080 / short_side, 4)
+    return tuple(round(side * scale / 2) * 2 for side in (width, height))
 
 
 def inspect_models(root):
@@ -60,7 +79,7 @@ def normalize_request(data):
     defaults = dict(model=MODEL, prompt='', negative_prompt='', width=832, height=480,
                     num_frames=33, fps=16, steps=20, cfg_scale=6, seed=-1, sampler='euler',
                     flow_shift=3, vae_tiling=True, max_vram=0, max_ram=0, offload='auto',
-                    exclusive=False, init_image=None, **POST_DEFAULTS)
+                    exclusive=False, init_image=None, vram_wait=120, fast_vae=False, **POST_DEFAULTS)
     unknown = data.keys() - defaults.keys()
     if unknown:
         raise ValueError('Unknown video option: ' + ', '.join(sorted(unknown)))
@@ -71,7 +90,8 @@ def normalize_request(data):
             raise ValueError('Invalid ' + field)
     if not options['prompt'].strip():
         raise ValueError('A text prompt is required')
-    ranges = {'width': (128, 1280), 'height': (128, 1280), 'num_frames': (5, 121),
+    ranges = {'width': (128, 1280), 'height': (128, 1280), 'num_frames': (5, 241),
+              'vram_wait': (0, 3600), 'interpolation_factor': (2, 4),
               'fps': (1, 60), 'steps': (1, 100), 'audio_steps': (1, 100), 'seed': (-1, 2**32 - 1),
               'cfg_scale': (1, 30), 'flow_shift': (0.1, 30),
               'max_vram': (0, 1024), 'max_ram': (0, 16384)}
@@ -88,11 +108,11 @@ def normalize_request(data):
         raise ValueError('Unsupported sampler')
     if options['offload'] not in ('auto', 'cpu', 'disk'):
         raise ValueError('Unsupported weight placement')
-    for key in ('vae_tiling', 'exclusive', 'audio', 'interpolate'):
+    for key in ('vae_tiling', 'fast_vae', 'exclusive', 'audio', 'interpolate', 'upscale'):
         if type(options[key]) is not bool:
             raise ValueError('Expected boolean ' + key)
-    if options['audio'] and not 0.64 <= options['num_frames'] / options['fps'] <= 8:
-        raise ValueError('MMAudio requires a duration of 0.64 to 8 seconds')
+    if options['audio'] and not 0.64 <= options['num_frames'] / options['fps'] <= 16:
+        raise ValueError('MMAudio requires a duration of 0.64 to 16 seconds')
     if options['seed'] == -1:
         options['seed'] = secrets.randbits(32)
     image = options.pop('init_image')
@@ -114,6 +134,12 @@ def video_payload(options, image):
                                       guidance={'txt_cfg': options['cfg_scale']}),
                    vae_tiling_params=dict(enabled=options['vae_tiling'], temporal_tiling=options['vae_tiling'],
                                           tile_size_w=256, tile_size_h=256, target_overlap=0.25))
+    if options['vae_tiling'] and options.get('fast_vae'):
+        width, height = options['width'], options['height']
+        size = FAST_TILES.get((max(width, height), min(width, height)))
+        if size:
+            w, h = size if width >= height else reversed(size)
+            request['vae_tiling_params'].update(tile_size_w=w, tile_size_h=h, target_overlap=.2)
     return request
 
 
@@ -127,7 +153,7 @@ class VideoBackend:
         components = inspect_models(self.model_dir)
         worker_ok = self.worker.is_file() and os.access(self.worker, os.X_OK)
         supported = sys.platform == 'linux'
-        return dict(model=MODEL, directory=str(self.model_dir), components=components,
+        return dict(model=MODEL, directory=str(self.model_dir), components=components, fast_tiles=list(FAST_TILES),
                     device=self.device, worker=str(self.worker), installed=worker_ok, supported=supported,
                     ready=supported and worker_ok and not any(item['error'] for item in components.values()))
 

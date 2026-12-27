@@ -1,5 +1,6 @@
 """Serial Wan generation and optional postprocessing on the console's GPU."""
 from collections import deque
+import base64
 import http.client
 import json
 import os
@@ -12,12 +13,36 @@ import tempfile
 import threading
 import time
 
-from launcher.diffusion import POST_DEFAULTS, VideoBackend, VideoMemoryError, launch, normalize_request, video_payload
+from launcher.diffusion import (POST_DEFAULTS, VideoBackend, VideoMemoryError, launch, normalize_request,
+                                segment_frames, video_payload)
 from console_memory import OOM
 
 JOB_PATH = re.compile(r'/v1/videos/(video_[0-9a-f]{24})(?:/(content|original|cancel|postprocess))?')
 TERMINAL = ('completed', 'cancelled', 'failed')
 MAX_VIDEO_REQUEST = 24 * 1024 * 1024
+
+
+def selected_gpu(rows, device):
+    """Map a logical ROCm ordinal through the process visibility masks."""
+    if not re.fullmatch(r'ROCm[0-9]+', device):
+        return None
+    visible = [row for row in rows if row.get('vendor') == 'amd']
+    for mask in (os.getenv('ROCR_VISIBLE_DEVICES'), os.getenv('HIP_VISIBLE_DEVICES', os.getenv('CUDA_VISIBLE_DEVICES'))):
+        if mask is None:
+            continue
+        selected = []
+        for item in mask.split(','):
+            name = item.strip()
+            if name.isdecimal() and len(name) < 6 and int(name) < len(visible):
+                selected.append(visible[int(name)])
+            else:
+                matches = [row for row in visible if name and row.get('uuid') == name]
+                if len(matches) != 1:
+                    return None
+                selected.extend(matches)
+        visible = selected
+    index = int(device[4:])
+    return visible[index] if index < len(visible) else None
 
 
 def valid_file(path, size):
@@ -44,6 +69,8 @@ class VideoQueue:
         self.pending = deque()
         self.thread = None
         self.active = None
+        self.gpu_snapshot = None
+        self.segment = None
         self.cancelled = threading.Event()
         self.closing = False
         self.lock = control.lock
@@ -68,7 +95,7 @@ class VideoQueue:
                 if record.get('status') == 'completed':
                     if record.get('format') == 'mp4' and not valid_file(path.with_suffix('.mp4'), record.get('bytes')):
                         continue
-                elif record.get('status') != 'failed' or 'original_bytes' not in record:
+                elif record.get('status') not in ('failed', 'cancelled') or 'original_bytes' not in record:
                     continue
                 self.records[path.stem] = record
             except (OSError, ValueError):
@@ -81,8 +108,27 @@ class VideoQueue:
             if self.post:
                 self.post.release_idle()
 
+    def gpu(self):
+        if self.gpu_snapshot:
+            return selected_gpu(self.gpu_snapshot().get('gpus', []), self.backend.device)
+
+    def _available(self):
+        gpu = self.gpu()
+        if not gpu or not gpu.get('total_bytes') or gpu.get('used_bytes') is None:
+            return None
+        used = gpu['used_bytes']
+        # A sample taken during the previous pass can lag process exit by a
+        # second. Check the same physical device before evicting a warm cache.
+        pci = gpu.get('pci_bus_id')
+        if gpu.get('source') == 'linux-amd-sysfs' and pci:
+            try:
+                used = int((Path('/sys/bus/pci/devices') / pci / 'mem_info_vram_used').read_text())
+            except (OSError, ValueError):
+                pass
+        return gpu['total_bytes'], gpu['total_bytes'] - used
+
     def config(self):
-        return dict(self.backend.inspect(), post=self.post.inspect() if self.post else None)
+        return dict(self.backend.inspect(), gpu=self.gpu(), post=self.post.inspect() if self.post else None)
 
     def configure(self, data):
         if not self.post:
@@ -104,16 +150,18 @@ class VideoQueue:
                 source = self.records.get(source_id)
                 if not source or (source['status'] != 'completed' and 'original_bytes' not in source):
                     raise ValueError('Original video unavailable')
-            if not isinstance(data, dict) or data.keys() - POST_DEFAULTS.keys() - {'exclusive'}:
-                raise ValueError('Only postprocessing options and exclusive are accepted')
+            if not isinstance(data, dict) or data.keys() - POST_DEFAULTS.keys() - {'exclusive', 'vram_wait'}:
+                raise ValueError('Only postprocessing options, vram_wait and exclusive are accepted')
             data = {**source['options'], **POST_DEFAULTS, **data}
         options, image = normalize_request(data)
-        if options['audio'] or options['interpolate']:
+        if not source_id and options['num_frames'] > 121 and (not self.post or not self.post.inspect()['segments']):
+            raise ValueError('Long video requires the PyAV postprocessing environment')
+        if options['audio'] or options['interpolate'] or options['upscale']:
             if not self.post:
                 raise ValueError('Video postprocessing requires Linux HIP')
             self.post.check(options)
         elif source_id:
-            raise ValueError('Select audio or interpolation')
+            raise ValueError('Select audio, interpolation or upscaling')
         if not source_id and not self.backend.inspect()['ready']:
             raise ValueError('Check sd-server, Q6_K, UMT5 Q8_0 and Wan2.2 VAE in the Video tab')
         with self.lock:
@@ -194,7 +242,28 @@ class VideoQueue:
 
     def _progress(self, value):
         with self.lock:
-            self.records[self.active]['progress'] = value
+            self.records[self.active]['progress'] = dict(value, segment=self.segment) if self.segment else value
+
+    def _wait_for_memory(self, options, minimum):
+        # Admission threshold only. The HIP allocator remains authoritative.
+        timeout = options['vram_wait']
+        deadline = time.monotonic() + timeout
+        while timeout and not self.cancelled.is_set():
+            available = self._available()
+            if not available:
+                return
+            total, free = available
+            needed = min(minimum * 2**30, total * .85)
+            if free >= needed:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise VideoMemoryError('Timed out waiting for free GPU memory')
+            if self.post:
+                self.post.release_idle()
+            self._progress(dict(stage='waiting_vram', free_gib=round(free / 2**30, 1),
+                                need_gib=round(needed / 2**30, 1), remaining=round(remaining)))
+            self.cancelled.wait(min(1, remaining))
 
     def _generate(self, options, image):
         path = self.directory / 'video.log'
@@ -221,14 +290,83 @@ class VideoQueue:
             os.link(source, media, follow_symlinks=False)
             return
         options = record['options']
-        plan = self.post.wan_options(options) if self.post else options
+        counts = segment_frames(options['num_frames'])
+        if len(counts) == 1:
+            self._render_clip(options, image, media)
+            return
+        folder = media.parent
+        # Fail before the first expensive pass if PyAV or PNG support is missing.
+        self._bridge('check', folder, counts[0], options)
+        self.segment = 1
+        try:
+            self._render_clip(dict(options, num_frames=counts[0]), image, media)
+            if not media.is_file():
+                return
+            # Only a fully written pass is eligible for recovery.
+            media.replace(folder / 'first.webm')
+            if self.cancelled.is_set():
+                return
+            self._bridge('tail', folder, counts[0], options)
+            reference = 'data:image/png;base64,' + base64.b64encode((folder / 'tail.png').read_bytes()).decode()
+            self.segment = 2
+            second = dict(options, num_frames=counts[1], seed=(options['seed'] + 1) % 2**32)
+            self._render_clip(second, reference, folder / 'second.webm')
+            if not self.cancelled.is_set():
+                self._bridge('join', folder, counts[0], options)
+                (folder / 'joined.webm').replace(media)
+        finally:
+            self.segment = None
+
+    def _bridge(self, action, folder, first_count, options):
+        self._progress({'stage': 'preparing' if action == 'check' else 'joining'})
+        script = self.post.script.with_name('segments.py')
+        with self.private_log(self.directory / 'segments.log', truncate=True) as log:
+            result = subprocess.run([self.post.python, '-I', script, action, folder, str(first_count),
+                                     str(options['num_frames']), str(options['fps'])],
+                                    stdout=log, stderr=log, timeout=30)
+        if result.returncode:
+            if action == 'check':
+                raise RuntimeError('Verify PyAV and Pillow in the video postprocessing environment. See segments.log')
+            raise RuntimeError('Could not connect Wan segments. See segments.log')
+
+    def _render_clip(self, options, image, media):
+        large = options['width'] * options['height'] > 832 * 480 or options['num_frames'] > 65
+        self._wait_for_memory(options, 8 if large else 6)
+        if self.cancelled.is_set():
+            return
+        self._progress({'stage': 'loading'})
+        plan = options
+        if not options['max_vram'] and options['offload'] == 'auto':
+            available = self._available()
+            if available:
+                total, free = (value / 2**30 for value in available)
+                # On a 16 GiB card the last ~4 GiB of residency have very
+                # little effect on sampling, but compete with VAE workspaces.
+                if 14 <= total <= 18 and free >= 14:
+                    plan = dict(options, max_vram=11)
+        budgeted = plan
+        if self.post:
+            plan = self.post.wan_options(plan)
         try:
             video = self._generate(plan, image)
         except VideoMemoryError:
-            if self.cancelled.is_set() or not self.post or not self.post.release_idle():
+            if self.cancelled.is_set():
+                return
+            reclaimed = self.post and self.post.release_idle()
+            if not reclaimed and not (options['vram_wait'] and self._available()):
                 raise
+            retry = budgeted
+            if not reclaimed:
+                # A different process may have started after admission. Free
+                # device weights without changing the seed or clip dimensions.
+                if options['offload'] != 'auto':
+                    raise
+                retry = dict(options, offload='cpu', max_vram=min(options['max_vram'] or 8, 8))
+            self._wait_for_memory(options, 8 if large else 6)
+            if self.cancelled.is_set():
+                return
             self._progress({'stage': 'loading'})
-            video = self._generate(options, image)
+            video = self._generate(retry, image)
         if not self.cancelled.is_set():
             media.write_bytes(video)
 
@@ -236,33 +374,45 @@ class VideoQueue:
         options = record['options']
         with tempfile.TemporaryDirectory(dir=self.directory) as staging:
             media = Path(staging) / (record['id'] + '.webm')
-            metadata = media.with_suffix('.json')
-            self._original(record, image, media)
-            if self.cancelled.is_set():
-                return
-            files = [media]
-            completed = dict(record, status='completed', format='webm', bytes=media.stat().st_size)
-            if options['audio'] or options['interpolate']:
-                completed['original_bytes'] = completed['bytes']
-                try:
-                    result = self.post.run(media, options, self._progress, self.cancelled)
-                    if self.cancelled.is_set():
-                        return
-                    output = media.with_suffix('.mp4')
-                    completed.update(format='mp4', post=result, bytes=output.stat().st_size)
-                    files.append(output)
-                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-                    if 'source_id' in record:
-                        raise
-                    # A costly Wan job succeeded. Keep its WebM available for a retry.
-                    completed.update(status='failed', error=str(error)[:512])
-                    if isinstance(error, VideoMemoryError):
-                        completed['error_code'] = 'insufficient_vram'
-            completed.update(finished=time.time(), progress={'stage': completed['status']})
-            metadata.write_text(json.dumps(completed, ensure_ascii=False), encoding='utf-8')
+            first = media.with_name('first.webm')
+            completed = dict(record, status='completed', format='webm')
+            original_ready = False
+            try:
+                self._original(record, image, media)
+                original_ready = media.is_file()
+                if original_ready and (options['audio'] or options['interpolate'] or options['upscale']):
+                    minimum = 3 if options['audio'] or options['upscale'] else 1
+                    self._wait_for_memory(options, minimum)
+                    if not self.cancelled.is_set():
+                        result = self.post.run(media, options, self._progress, self.cancelled)
+                        completed.update(format='mp4', post=result)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, http.client.HTTPException) as error:
+                if 'source_id' in record or not (original_ready or first.is_file()):
+                    raise
+                completed.update(status='failed', error=str(error)[:512])
+                if isinstance(error, VideoMemoryError):
+                    completed['error_code'] = 'insufficient_vram'
+            if not original_ready and first.is_file():
+                first.replace(media)
+                completed.update(requested_frames=options['num_frames'],
+                                 options=dict(options, num_frames=segment_frames(options['num_frames'])[0]))
+                original_ready = True
             with self.lock:
                 if self.cancelled.is_set():
-                    return
+                    if 'source_id' in record or not original_ready:
+                        return
+                    completed.update(status='cancelled', format='webm')
+                    for key in ('post', 'error', 'error_code'):
+                        completed.pop(key, None)
+                files = [media]
+                if completed['format'] == 'mp4':
+                    files.append(media.with_suffix('.mp4'))
+                if completed['format'] == 'mp4' or completed['status'] != 'completed':
+                    completed['original_bytes'] = media.stat().st_size
+                completed['bytes'] = files[-1].stat().st_size
+                completed.update(finished=time.time(), progress={'stage': completed['status']})
+                metadata = media.with_suffix('.json')
+                metadata.write_text(json.dumps(completed, ensure_ascii=False), encoding='utf-8')
                 # Commit metadata last so recovery sees only complete results.
                 published = []
                 try:

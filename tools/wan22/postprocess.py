@@ -64,7 +64,7 @@ def read_wan(path):
             raise ValueError('Expected a Wan video with integer FPS')
         fps = fps.numerator
         for frame in source.decode(stream):
-            if (len(frames) >= 121 or frame.width > 1280 or frame.height > 1280
+            if (len(frames) >= 241 or frame.width > 1280 or frame.height > 1280
                     or frame.width * frame.height > 1280 * 704 or frame.width % 2 or frame.height % 2):
                 raise ValueError('Input exceeds the Wan console limits or has odd dimensions')
             if frame.time is None or abs(frame.time - len(frames) / fps) > 0.001:
@@ -78,10 +78,13 @@ def read_wan(path):
 
 
 def encode(path, frames, fps, waveform, rate, shape):
-    with av.open(path, 'w', format='mp4') as output:
+    with av.open(path, 'w', format='mp4', options={'movflags': '+faststart'}) as output:
         video = output.add_stream('libx264', rate=fps, options={'preset': 'veryfast', 'crf': '16'})
         video.codec_context.height, video.codec_context.width = shape[:2]
         video.codec_context.pix_fmt = 'yuv420p'
+        video.codec_context.color_primaries = 1
+        video.codec_context.color_trc = 1
+        video.codec_context.colorspace = 1
         if waveform is not None:
             audio = output.add_stream('aac', rate=rate)
             audio.codec_context.layout = 'mono'
@@ -94,6 +97,7 @@ def encode(path, frames, fps, waveform, rate, shape):
 
         def write(index, rgb):
             frame = av.VideoFrame.from_ndarray(rgb, format='rgb24')
+            frame = frame.reformat(format='yuv420p', dst_colorspace='ITU709')
             frame.pts = index
             output.mux(video.encode(frame))
 
@@ -108,6 +112,7 @@ def encode(path, frames, fps, waveform, rate, shape):
             for future in pending:
                 future.result()
         output.mux(video.encode())
+        return index + 1
 
 
 def initialize(device=0):
@@ -123,17 +128,13 @@ class Pipeline:
     def __init__(self, root, reference=False):
         self.root = root
         self.reference = reference
-        self.audio = self.rife = None
+        self.audio = self.rife = self.upscale = None
 
-    def prepare(self, source, audio, interpolate):
+    def prepare(self, source, audio, interpolate, upscale=False):
         with measure('decode'):
             frames, fps = read_wan(source)
-            inputs = None
-            if audio:
-                if not 0.64 <= len(frames) / fps <= 8:
-                    raise ValueError('Use a clip of 0.64 to 8 seconds for MMAudio')
-                from audio import video_inputs
-                inputs = video_inputs(frames, fps)
+            if audio and not 0.64 <= len(frames) / fps <= 16:
+                raise ValueError('Use a clip of 0.64 to 16 seconds for MMAudio')
         if audio and self.audio is None:
             with measure('audio.prepare'):
                 from audio import load_audio
@@ -142,37 +143,55 @@ class Pipeline:
             with measure('rife.prepare'):
                 from interpolate import load_rife
                 self.rife = load_rife(self.root, self.reference)
-        return frames, fps, inputs
+        if upscale and self.upscale is None:
+            with measure('upscale.prepare'):
+                from upscale import load_upscale
+                self.upscale = load_upscale(self.root)
+        return frames, fps, audio
 
-    def render(self, clip, output, prompt, seed, steps, interpolate, progress):
-        frames, fps, inputs = clip
+    def render(self, clip, output, prompt, seed, steps, interpolate, progress, factor=2, target=None):
+        frames, fps, audio = clip
         waveform = rate = None
-        if inputs is not None:
-            from audio import generate_audio
-            progress('audio')
-            waveform = generate_audio(self.audio, inputs, prompt, seed, steps, measure, self.reference)
-            rate = inputs[0].sampling_rate
+        if audio:
+            from audio import soundtrack
+            waveform, rate = soundtrack(self.audio, frames, fps, prompt, seed, steps,
+                                        measure, self.reference, progress)
         shape = frames[0].shape
-        if interpolate:
-            from interpolate import Interpolator
-            progress('interpolate')
-            with measure('rife.load'):
-                interpolator = Interpolator(self.rife, shape)
-            try:
-                with measure('rife.encode'):
-                    encode(output, interpolator.frames(frames), fps * 2, waveform, rate, shape)
-            finally:
-                with measure('rife.release'):
-                    del interpolator
-                    self.rife.cpu()
-                    torch.cuda.empty_cache()
-        else:
-            progress('mux')
-            encode(output, frames, fps, waveform, rate, shape)
+        factor = factor if interpolate else 1
+        stage = 'upscale' if target else 'interpolate' if interpolate else 'mux'
+        count = len(frames) * factor
+        sequence = frames
+        interpolator = None
+        try:
+            if target:
+                from upscale import enhance
+                shape = (target[1], target[0], 3)
+                sequence = enhance(self.upscale.cuda(), sequence, shape)
+            if interpolate:
+                from interpolate import Interpolator
+                with measure('rife.load'):
+                    interpolator = Interpolator(self.rife, shape)
+                sequence = interpolator.frames(sequence, factor)
+
+            def monitored():
+                for index, frame in enumerate(sequence):
+                    if index % 12 == 0:
+                        progress(stage, index, count)
+                    yield frame
+
+            with measure('rife.encode' if interpolate else 'video.encode'):
+                written = encode(output, monitored(), fps * factor, waveform, rate, shape)
+        finally:
+            del sequence, interpolator
+            if interpolate:
+                self.rife.cpu()
+            if target:
+                self.upscale.cpu()
             torch.cuda.empty_cache()
-        factor = 2 if interpolate else 1
-        return dict(fps=fps * factor, frames=len(frames) * factor,
-                    samples=len(waveform) if waveform is not None else 0)
+        result = dict(fps=fps * factor, frames=written, samples=len(waveform) if waveform is not None else 0)
+        if target:
+            result.update(width=shape[1], height=shape[0])
+        return result
 
 
 @torch.inference_mode()
@@ -182,7 +201,7 @@ def run(args, output):
     clip = pipeline.prepare(args.source, True, True)
     for index in range(args.cycles):
         start = time.perf_counter()
-        result = pipeline.render(clip, output, args.prompt, args.seed, args.steps, True, lambda _: None)
+        result = pipeline.render(clip, output, args.prompt, args.seed, args.steps, True, lambda *_: None)
         print(json.dumps(dict(cycle=index + 1, seconds=time.perf_counter() - start, **result)), flush=True)
 
 

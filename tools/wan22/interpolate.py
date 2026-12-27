@@ -1,4 +1,4 @@
-"""RIFE 4.25 at 2x with one pair on the device at a time."""
+"""RIFE 4.25 with one pair on the device at a time."""
 
 import numpy as np
 import torch
@@ -66,22 +66,30 @@ class Interpolator:
         weight = mask.sigmoid()
         return a * weight + b * (1 - weight)
 
-    def frames(self, frames):
-        height, width = frames[0].shape[:2]
-        left = self.prepare(frames[0])
-        for first, second in zip(frames, frames[1:]):
+    def frames(self, frames, factor=2):
+        if factor == 2:
+            self.half_time.fill_(.5)
+        frames = iter(frames)
+        first = next(frames)
+        height, width = first.shape[:2]
+        left = self.prepare(first)
+        for second in frames:
             yield first
             right = self.prepare(second)
             # Hold on abrupt cuts instead of blending unrelated shots.
             diff = first[::8, ::8].astype(np.int16) - second[::8, ::8]
-            if np.abs(diff).mean() > 0.3 * 255:
-                yield first
-            else:
+            cut = np.abs(diff).mean() > 0.3 * 255
+            for part in range(1, factor):
+                if cut:
+                    yield first
+                    continue
+                if factor != 2:
+                    self.half_time.fill_(part / factor)
                 mid = self.midpoint(left, right)[0, :, :height, :width]
                 rgb = mid.permute(1, 2, 0).mul_(255).round_().clamp_(0, 255).byte()
                 yield rgb.contiguous().cpu().numpy()
                 del mid, rgb
-            left = right
-        # One extra display interval preserves N/fps rather than (N-0.5)/fps.
-        yield frames[-1]
-        yield frames[-1]
+            first, left = second, right
+        # Preserve the final frame's full display interval.
+        for _ in range(factor):
+            yield first

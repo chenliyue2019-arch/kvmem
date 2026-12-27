@@ -2802,6 +2802,7 @@ def main():
     control.port = server.server_port
     server.control, server.gpus = control, gpu_inventory()
     server.hardware = SystemHardwareSampler().start()
+    control.video.gpu_snapshot = server.hardware.gpu_sampler.snapshot
     url = console_url(args.host, server.server_port, args.language)
     print(f'KVMem console: {url}', flush=True)
     if args.host != '127.0.0.1':

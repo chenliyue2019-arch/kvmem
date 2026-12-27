@@ -64,21 +64,55 @@ def load_audio(root):
     return features.eval(), net, decoder
 
 
-def sample_frames(frames, fps, rate, count):
-    # The last frame remains visible for one source-frame interval.
+def sample_frames(frames, fps, rate, count, size):
+    # Bound the temporary full-resolution RGB batch even for an 8 s HD clip.
     indices = ((np.arange(count) * fps + rate - 1) // rate).clip(max=len(frames) - 1)
-    return torch.from_numpy(np.stack([frames[i] for i in indices])).permute(0, 3, 1, 2)
+    batches = []
+    for start in range(0, count, 16):
+        batch = np.stack([frames[i] for i in indices[start:start + 16]])
+        batch = torch.from_numpy(batch).permute(0, 3, 1, 2)
+        batches.append(v2.functional.resize(batch, size, v2.InterpolationMode.BICUBIC))
+    return torch.cat(batches)
 
 
 def video_inputs(frames, fps):
     duration = len(frames) / fps
     cfg = replace(CONFIG_44K, duration=duration)
-    clip = sample_frames(frames, fps, cfg.clip_frame_rate, cfg.clip_seq_len)
-    sync = sample_frames(frames, fps, cfg.sync_frame_rate, int(duration * cfg.sync_frame_rate))
-    clip = v2.functional.resize(clip, [384, 384], v2.InterpolationMode.BICUBIC)
-    sync = v2.functional.resize(sync, [224], v2.InterpolationMode.BICUBIC)
+    clip = sample_frames(frames, fps, cfg.clip_frame_rate, cfg.clip_seq_len, [384, 384])
+    sync = sample_frames(frames, fps, cfg.sync_frame_rate, int(duration * cfg.sync_frame_rate), [224])
     sync = v2.functional.center_crop(sync, [224, 224])
     return cfg, clip[None].float().div_(255), sync[None].float().div_(255).sub_(0.5).mul_(2)
+
+
+def soundtrack(models, frames, fps, prompt, seed, steps, measure, reference, progress):
+    # Balance overlapping windows so even a clip just above 8 s has enough
+    # context on each side. Absolute sample offsets prevent rounding drift.
+    count = len(frames)
+    overlap = max(1, round(.4 * fps))
+    stride = 8 * fps - overlap
+    windows = max(1, (count - overlap + stride - 1) // stride)
+    rate = CONFIG_44K.sampling_rate
+    track = np.empty(round(count / fps * rate), dtype=np.float32)
+    written = 0
+    for index in range(windows):
+        start = index * (count - overlap) // windows
+        stop = (index + 1) * (count - overlap) // windows + overlap
+        progress('audio', index, windows)
+        inputs = video_inputs(frames[start:stop], fps)
+        samples = generate_audio(models, inputs, prompt, (seed + index) % 2**32, steps, measure, reference)
+        offset = round(start / fps * rate)
+        end = round(stop / fps * rate)
+        if offset + len(samples) < end:
+            samples = np.pad(samples, (0, end - offset - len(samples)), mode='edge')
+        if written > offset:
+            fade = np.linspace(0, np.pi / 2, written - offset, dtype=np.float32)
+            track[offset:written] *= np.cos(fade)
+            track[offset:written] += samples[:written - offset] * np.sin(fade)
+        track[written:end] = samples[written - offset:end - offset]
+        written = end
+    if windows > 1:
+        track /= max(1., float(np.max(np.abs(track))) / .98)
+    return track, rate
 
 
 def sample_latents(net, cfg, clip, sync, text, seed, steps, reference):

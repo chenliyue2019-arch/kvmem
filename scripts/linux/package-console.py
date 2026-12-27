@@ -40,7 +40,8 @@ def package(source, output, chat, wheel, expected, backend='ninfer'):
              'scripts/check-recall-worker.py',
              'docs/linux-launcher.md', 'docs/wan22-video.md', 'docs/wan22-postprocess.md',
              'tools/wan22/worker.py', 'tools/wan22/postprocess.py', 'tools/wan22/audio.py',
-             'tools/wan22/interpolate.py', 'tools/wan22/requirements.txt']
+             'tools/wan22/interpolate.py', 'tools/wan22/segments.py', 'tools/wan22/upscale.py',
+             'tools/wan22/requirements.txt']
     if backend in ('radiance','all'):
         files.extend(('backends/radiance/tools/inspect_rad.py',
                       'backends/radiance/tools/draft_control.py'))
